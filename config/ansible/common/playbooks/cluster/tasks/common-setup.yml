@@ -1,0 +1,456 @@
+# Shared by both plays in ../setup.yml: Play 1 (hosts: control_plane_seed,
+# install_mode=seed) runs this once to create the cluster; Play 2 (hosts:
+# control_plane:!control_plane_seed, serial: 1, install_mode=join) runs
+# this once per additional member, one at a time, to join it to the seed.
+# Only the install-standalone.sh invocation differs between the two modes;
+# everything else (render/drift-check/stage config, install helm, install
+# or upgrade the vcluster binary, wait for readiness, install Cilium) is
+# identical regardless of role.
+- name: summary
+  debug:
+    msg:
+      - "host:         {{ inventory_hostname }} ({{ node_ip }})"
+      - "cluster:      {{ cluster_name }}"
+      - "install_mode: {{ install_mode }}"
+      - "versions:     vcluster={{ vcluster_version }} k8s={{ k8s_version }} cilium={{ cilium_version }} helm={{ helm_version }}"
+
+- name: name resolution works
+  command: resolvectl query github.com
+  register: dns_check
+  changed_when: false
+  failed_when: false
+
+- name: refuse a host that cannot resolve names
+  fail:
+    msg:
+      - "{{ inventory_hostname }} cannot resolve github.com; every download below would fail"
+      - "run host/setup first: config/ansible/play {{ scope }}/{{ inventory_dir | basename }} host/setup"
+  when: dns_check.rc != 0
+
+- name: is vcluster.service already running
+  command: systemctl is-active vcluster.service
+  register: vcluster_active
+  changed_when: false
+  failed_when: false
+
+- name: vcluster.service is running
+  set_fact:
+    vcluster_running: "{{ vcluster_active.rc == 0 }}"
+
+- name: installed vcluster version, if running
+  command: /var/lib/vcluster/bin/vcluster-cli version
+  register: installed_vcluster
+  changed_when: false
+  failed_when: false
+  when: vcluster_running
+
+# vcluster_version is "v0.37.4"; `vcluster version` prints "vcluster version 0.37.4" —
+# strip the leading v from the desired value rather than add one to the parsed value,
+# since a missing version command (rc != 0, e.g. a pre-upgrade host with no CLI placed
+# yet) must compare unequal, not accidentally equal on two empty strings.
+- name: compare installed vs desired vcluster version
+  set_fact:
+    installed_vcluster_version: "{{ installed_vcluster.stdout | default('') | regex_search('[0-9]+\\.[0-9]+\\.[0-9]+') | default('', true) }}"
+    desired_vcluster_version: "{{ vcluster_version | regex_replace('^v', '') }}"
+
+- name: decide between install/upgrade and converge
+  set_fact:
+    skip_vcluster: "{{ vcluster_running and installed_vcluster_version == desired_vcluster_version }}"
+
+- name: converge only
+  debug:
+    msg: "vcluster.service already running at {{ desired_vcluster_version }} on {{ inventory_hostname }}; converging Cilium (no reinstall)"
+  when: skip_vcluster
+
+- name: in-place upgrade needed
+  debug:
+    msg: >-
+      vcluster.service on {{ inventory_hostname }} is running
+      {{ installed_vcluster_version | default('an unknown version', true) }}, target is
+      {{ desired_vcluster_version }} — upgrading in place (install-standalone.sh stops the
+      service, swaps the binary, and restarts it; /var/lib/vcluster state is untouched)
+  when: vcluster_running and not skip_vcluster
+
+- name: config directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /etc/vcluster
+    - /etc/cilium
+
+- name: compare the rendered config with what the running control plane loaded
+  command: diff -u /etc/vcluster/vcluster.yaml -
+  args:
+    stdin: "{{ vcluster_yaml }}"
+    stdin_add_newline: false
+  register: vcluster_drift
+  changed_when: false
+  failed_when: false
+  when: vcluster_running
+
+- name: could not read the running config
+  fail:
+    msg: "diff could not compare /etc/vcluster/vcluster.yaml on {{ inventory_hostname }}: {{ vcluster_drift.stderr }}"
+  when: vcluster_running and vcluster_drift.rc > 1
+
+- name: refuse to stage a config the running cluster is not using
+  fail:
+    msg: |-
+      the rendered vcluster.yaml differs from what the running control plane on {{ inventory_hostname }} loaded:
+      {{ vcluster_drift.stdout }}
+      a running vCluster does not reload its config; this playbook will not stage a file the cluster is not using
+      (this also blocks an in-place version upgrade — install-standalone.sh would reuse this
+      config as-is, so a drifted file is refused here rather than silently carried into the upgrade)
+      to move this host onto the new config, remove the cluster first and rerun
+  when: vcluster_running and vcluster_drift.rc == 1
+
+- name: stage vcluster.yaml (advertise address {{ node_ip }})
+  copy:
+    content: "{{ vcluster_yaml }}"
+    dest: /etc/vcluster/vcluster.yaml
+    owner: root
+    group: root
+    mode: "0644"
+  when: not vcluster_running
+
+- name: stage Cilium values (API via 127.0.0.1:{{ local_api_port }})
+  copy:
+    content: "{{ cilium_values }}"
+    dest: /etc/cilium/values.yaml
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: helm present
+  stat:
+    path: /usr/local/bin/helm
+    follow: true
+  register: helm_bin
+
+- name: installed helm version, if present
+  command: /usr/local/bin/helm version --template '{{ "{{" }}.Version{{ "}}" }}'
+  register: installed_helm
+  changed_when: false
+  failed_when: false
+  when: helm_bin.stat.exists
+
+- name: install or upgrade helm {{ helm_version }}
+  when: not helm_bin.stat.exists or installed_helm.stdout != helm_version
+  block:
+    - name: clear a dangling helm link
+      file:
+        path: /usr/local/bin/helm
+        state: absent
+    - name: download helm
+      get_url:
+        url: "https://get.helm.sh/helm-{{ helm_version }}-linux-amd64.tar.gz"
+        checksum: "sha256:https://get.helm.sh/helm-{{ helm_version }}-linux-amd64.tar.gz.sha256sum"
+        dest: "/tmp/helm-{{ helm_version }}.tgz"
+        mode: "0644"
+      register: helm_dl
+      retries: 5
+      delay: 10
+      until: helm_dl is succeeded
+    - name: unpack helm
+      unarchive:
+        src: "/tmp/helm-{{ helm_version }}.tgz"
+        dest: /tmp
+        remote_src: true
+    - name: place helm
+      copy:
+        src: /tmp/linux-amd64/helm
+        dest: /usr/local/bin/helm
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+    - name: clean up helm download
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/helm-{{ helm_version }}.tgz"
+        - /tmp/linux-amd64
+
+- name: earlier vCluster state on this host
+  stat:
+    path: "{{ item }}"
+  loop:
+    - /var/lib/vcluster/etcd
+    - /var/lib/vcluster/pki
+    - /etc/kubernetes/kubelet.conf
+  register: stale_state
+  when: not vcluster_running
+
+- name: refuse to reinstall over stale state
+  fail:
+    msg:
+      - "this host has vCluster or kubelet state from an earlier install but vcluster.service is not running"
+      - "reinstalling over stale state is not supported; remove /var/lib/vcluster and /etc/kubernetes, then rerun"
+  when: not vcluster_running and (stale_state.results | selectattr('stat.exists') | list | length > 0)
+
+- name: install vCluster Standalone {{ vcluster_version }}
+  when: not skip_vcluster
+  block:
+    - name: download the release artifacts
+      get_url:
+        url: "{{ release_url }}/{{ item.name }}"
+        dest: "/tmp/{{ item.name }}-{{ vcluster_version }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { name: install-standalone.sh, mode: "0644" }
+        - { name: vcluster-linux-amd64-standalone, mode: "0755" }
+        - { name: vcluster-linux-amd64, mode: "0755" }
+      register: release_dl
+      retries: 5
+      delay: 10
+      until: release_dl is succeeded
+    # An in-place upgrade must stop BOTH units that exec
+    # /var/lib/vcluster/bin/vcluster before install-standalone.sh copies over
+    # it, or the cp fails with "Text file busy". The script only stops
+    # vcluster.service; vcluster-daemon.service runs the same binary and must
+    # be stopped here. Stopping a unit that doesn't exist yet is a no-op.
+    - name: stop vcluster-daemon.service before swapping the binary
+      systemd:
+        name: vcluster-daemon.service
+        state: stopped
+      when: vcluster_running
+    - name: stop vcluster.service before swapping the binary
+      systemd:
+        name: vcluster.service
+        state: stopped
+      when: vcluster_running
+    # loop + until retries each item individually against the *item's own* result,
+    # not the aggregated .results list (that only exists once the loop is done) —
+    # so this is two separate scalar tasks rather than one looped one.
+    - name: wait for vcluster-daemon.service to fully release the binary
+      command: systemctl show vcluster-daemon.service --property=MainPID --value
+      register: daemon_mainpid
+      changed_when: false
+      failed_when: false
+      retries: 20
+      delay: 1
+      until: daemon_mainpid.stdout == '0'
+      when: vcluster_running
+    - name: wait for vcluster.service to fully release the binary
+      command: systemctl show vcluster.service --property=MainPID --value
+      register: control_mainpid
+      changed_when: false
+      failed_when: false
+      retries: 20
+      delay: 1
+      until: control_mainpid.stdout == '0'
+      when: vcluster_running
+    # install_mode == 'join' appends --join-token/--join-endpoint, pointed at the
+    # seed (vcluster docs: control-plane joins happen one at a time, against a
+    # single already-up member — never a VIP/LB that could still be migrating).
+    #
+    # --join-endpoint must be bare host:port, NOT a URL — install-standalone.sh
+    # builds "https://$JOIN_ENDPOINT/..." itself, so a "https://" prefix here
+    # doubles the scheme and silently breaks the join curl calls.
+    #
+    # Never pass --binary on a join: the script treats --binary and
+    # --join-token as mutually exclusive branches, and --binary wins, so the
+    # "joining" member silently bootstraps its own new single-member etcd
+    # cluster. A real join fetches the seed's binary, vcluster.yaml and pki
+    # from the join endpoint; the locally staged vcluster.yaml is seed-only.
+    #
+    # no_log on the whole task when joining, since the command line embeds the
+    # short-lived token; `until` and retry still work with logging suppressed.
+    - name: run install-standalone.sh
+      command: >-
+        sh /tmp/install-standalone.sh-{{ vcluster_version }}
+        {{ ('--binary /tmp/vcluster-linux-amd64-standalone-' ~ vcluster_version) if install_mode != 'join' else '' }}
+        --vcluster-name {{ cluster_name }}
+        --config /etc/vcluster/vcluster.yaml
+        --node-ip {{ node_ip }}
+        --skip-wait
+        {{ ('--join-token ' ~ join_token ~ ' --join-endpoint ' ~ hostvars[groups['control_plane_seed'][0]].node_ip ~ ':8443') if install_mode == 'join' else '' }}
+      register: installer
+      no_log: "{{ install_mode == 'join' }}"
+      # Safety net only — the stop/wait pair above should already have cleared the
+      # race; a retry here covers anything that slips past that wait.
+      retries: 5
+      delay: 3
+      until: installer.rc == 0
+    - name: place the vcluster CLI
+      copy:
+        src: "/tmp/vcluster-linux-amd64-{{ vcluster_version }}"
+        dest: /var/lib/vcluster/bin/vcluster-cli
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+    # install-standalone.sh restarts vcluster.service for us (it creates that unit
+    # file itself); it never touches vcluster-daemon.service, which would otherwise
+    # just sit in the stopped state we forced above, still on the old binary.
+    - name: restart vcluster-daemon.service onto the new binary
+      systemd:
+        name: vcluster-daemon.service
+        state: restarted
+      when: vcluster_running
+    - name: clean up release downloads
+      file:
+        path: "/tmp/{{ item }}-{{ vcluster_version }}"
+        state: absent
+      loop:
+        - install-standalone.sh
+        - vcluster-linux-amd64-standalone
+        - vcluster-linux-amd64
+
+- name: wait for the control plane
+  block:
+    - name: poll /readyz through the host kubeconfig
+      command: "{{ kubectl }} get --raw /readyz"
+      register: readyz
+      changed_when: false
+      retries: 120
+      delay: 10
+      until: readyz.rc == 0
+  rescue:
+    - name: vcluster.service log
+      command: journalctl -u vcluster.service --no-pager -n 100
+      register: vcluster_log
+      changed_when: false
+      failed_when: false
+    - name: control plane never became ready
+      fail:
+        msg: "{{ vcluster_log.stdout_lines }}"
+
+- name: link vcluster CLI
+  file:
+    src: /var/lib/vcluster/bin/vcluster-cli
+    dest: /usr/local/bin/vcluster
+    state: link
+    force: true
+
+- name: root kube directory
+  file:
+    path: /root/.kube
+    state: directory
+    mode: "0700"
+
+- name: link the host kubeconfig for root
+  file:
+    src: /var/lib/vcluster/kubeconfig.yaml
+    dest: /root/.kube/config
+    state: link
+    force: true
+
+# Staged (and the unit restarted) whenever scale_profile != single-node,
+# regardless of install_mode — a converge-only rerun must still pick up a
+# scale_profile change without requiring a full reinstall.
+- name: scale tuning (GOGC/GOMEMLIMIT) for scale_profile={{ scale_profile | default('single-node') }}
+  when: scale_profile is defined and scale_profile != 'single-node'
+  block:
+    - name: vcluster.service.d directory
+      file:
+        path: /etc/systemd/system/vcluster.service.d
+        state: directory
+        mode: "0755"
+    - name: stage the scale-tuning systemd drop-in
+      template:
+        src: vcluster-scale-tuning.conf.j2
+        dest: /etc/systemd/system/vcluster.service.d/scale-tuning.conf
+        owner: root
+        group: root
+        mode: "0644"
+      vars:
+        scale_profiles: "{{ lookup('file', playbook_dir ~ '/vars/scale-profiles.yml') | from_yaml }}"
+      register: scale_tuning_conf
+    - name: reload systemd and restart vcluster.service if the drop-in changed
+      systemd:
+        name: vcluster.service
+        daemon_reload: true
+        state: restarted
+      when: scale_tuning_conf.changed
+
+# Only meaningful when control_plane_join_node is true — if the control
+# plane never self-joins as a kubelet Node (see vcluster.yaml.j2 and
+# group_vars' control_plane_join_node), nothing in this step's chain
+# (vcluster-daemon's self-join half, and this host registering as a Node)
+# ever happens on a control-plane host, by design: workloads run only on
+# the separate GPU/CPU worker pool. Unverified: whether
+# vcluster-daemon.service still runs (as the load-balancer proxy only) when
+# joinNode.enabled: false; if so, narrow this `when:` to node registration.
+- name: wait for the node-local control-plane endpoint and the node
+  when: control_plane_join_node | default(true) | bool
+  block:
+    - name: poll /readyz on 127.0.0.1:{{ local_api_port }}
+      command: >-
+        /usr/local/bin/kubectl --server https://127.0.0.1:{{ local_api_port }}
+        --insecure-skip-tls-verify --request-timeout=5s get --raw /readyz
+      register: lb_ready
+      changed_when: false
+      retries: 60
+      delay: 5
+      until: lb_ready.rc == 0
+    - name: wait for {{ inventory_hostname }} to register as a node
+      command: "{{ kubectl }} get nodes --no-headers"
+      register: nodes
+      changed_when: false
+      retries: 60
+      delay: 10
+      until: nodes.rc == 0 and nodes.stdout_lines | length > 0
+  rescue:
+    - name: self-join progress in vcluster.service
+      shell: journalctl -u vcluster.service --no-pager -o cat | grep -iE 'join|kubeadm|daemon|kubelet|error' | tail -80
+      register: join_log
+      changed_when: false
+      failed_when: false
+    - name: node units
+      command: systemctl status vcluster-daemon.service kubelet.service containerd.service --no-pager -n 5
+      register: node_units
+      changed_when: false
+      failed_when: false
+    - name: the standalone self-join did not bring the node up
+      fail:
+        msg: "{{ ['the node-local control-plane endpoint on 127.0.0.1:' ~ local_api_port ~ ' (daemon_lb_port at N==1 or ha_endpoint_mode=daemon_lb, vcluster\\'s own 8443 proxy for kube_vip/external_lb HA) or the kubelet did not come up; the standalone control plane joins its own host once at start'] + join_log.stdout_lines + node_units.stdout_lines }}"
+
+- name: helm repo cilium
+  command: helm repo add cilium https://helm.cilium.io/ --force-update
+  register: helm_repo
+  changed_when: false
+  retries: 5
+  delay: 10
+  until: helm_repo.rc == 0
+
+- name: helm repo update
+  command: helm repo update
+  changed_when: false
+
+- name: install or upgrade Cilium {{ cilium_version }}
+  command: >-
+    helm upgrade --install cilium cilium/cilium
+    --version {{ cilium_version }}
+    --namespace kube-system
+    --values /etc/cilium/values.yaml
+    --wait --timeout 10m
+  environment:
+    KUBECONFIG: /var/lib/vcluster/kubeconfig.yaml
+
+# Skipped when the control plane never self-joins as a Node: the cluster
+# has zero Nodes until the first worker joins (see nodes/join-{gpu,cpu}.yml),
+# and `--for=condition=Ready node --all` has nothing meaningful to wait on
+# during control-plane bootstrap in that case. The /readyz poll above is
+# the readiness signal here instead.
+- name: wait for the node to be Ready
+  command: "{{ kubectl_wait }} --for=condition=Ready node --all --timeout=5m"
+  changed_when: false
+  when: control_plane_join_node | default(true) | bool
+
+- name: nodes
+  command: "{{ kubectl }} get nodes -o wide"
+  register: nodes_wide
+  changed_when: false
+
+- name: pods
+  command: "{{ kubectl }} get pods -A -o wide"
+  register: pods_wide
+  changed_when: false
+
+- name: cluster
+  debug:
+    msg: "{{ nodes_wide.stdout_lines + [''] + pods_wide.stdout_lines }}"

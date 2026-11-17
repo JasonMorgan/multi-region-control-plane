@@ -1,0 +1,13 @@
+# Staged at /etc/systemd/system/vcluster.service.d/scale-tuning.conf by
+# tasks/common-setup.yml when scale_profile != single-node — tunes the Go
+# runtime of the embedded apiserver/controller-manager/scheduler binary for
+# a Regional control plane carrying a large number of worker nodes. See
+# vars/scale-profiles.yml and docs/architecture.md's "Scale tuning" section.
+#
+# OPEN ITEM: confirm at implementation time whether install-standalone.sh
+# (for the pinned vcluster_version) exposes a more direct env-injection
+# flag before relying on this drop-in-file approach — nothing else in this
+# repo currently touches vcluster.service's environment.
+[Service]
+Environment=GOGC=200
+Environment=GOMEMLIMIT={{ scale_profiles[scale_profile].gomemlimit }}

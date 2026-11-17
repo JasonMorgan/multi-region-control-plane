@@ -1,0 +1,30 @@
+# Watches Deployments annotated `reloader.stakater.com/auto: "true"` and
+# rolling-restarts them when a referenced ConfigMap/Secret's content
+# changes — needed because vcluster-platform's chart passes the TLS cert
+# through env vars (secretKeyRef), which Kubernetes does not live-update in
+# a running pod the way a mounted volume would.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: reloader
+  namespace: reloader
+spec:
+  interval: 5m0s
+  timeout: 15m0s
+  targetNamespace: reloader
+  storageNamespace: reloader
+  releaseName: reloader
+  install:
+    createNamespace: true
+  chart:
+    spec:
+      chart: reloader
+      # Check github.com/stakater/Reloader/releases for newer or CVE-fixed
+      # versions
+      version: "2.2.18"
+      sourceRef:
+        kind: HelmRepository
+        name: stakater
+        namespace: reloader
+  values:
+    fullnameOverride: reloader

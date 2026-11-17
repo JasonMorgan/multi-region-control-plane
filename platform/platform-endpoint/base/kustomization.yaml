@@ -1,0 +1,6 @@
+# Only for environments fronted by an external load balancer: listed by
+# both regions' cluster.<env>.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - service.yaml

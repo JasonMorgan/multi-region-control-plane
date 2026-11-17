@@ -1,0 +1,267 @@
+# Brings Flux up on this cluster: flux-operator, the FluxInstance, the git
+# deploy-key Secret, the per-cluster cluster-config ConfigMap, the
+# GitRepository, and one root "entrypoint" Kustomization that syncs this
+# environment's own directory, config/{{ scope }}/{{ env_name }}/, whose
+# cluster.{{ env_name }}.yaml lists every Flux Kustomization that
+# environment runs (see config/README.md). Everything below that entry point is reconciled from
+# Git by Flux from then on; rerun this play only to change what it stages
+# itself (cluster-config, the deploy key, the branch). This is the sequence README.md's step 2
+# (Global) and step 3 (Regional) used to run by hand from the workstation
+# through an SSH tunnel. Runs on control_plane instead, against the host's
+# own local kubeconfig — same as every other cluster-touching playbook in
+# this repo (platform/secrets.yml, cluster/register.yml) — so no tunnel is
+# needed and the sequence is idempotent/rerunnable like the rest of them.
+#
+# Reads platform/flux/flux-instance.yaml and platform/flux/git-repository.yaml
+# straight from this checkout (the GitRepository namespace/secret name come
+# from parsing git-repository.yaml itself, so renaming them per "Using this
+# template" step 2 needs no change here).
+#
+# cluster-config: instance-specific scalars only (hostnames, project ID,
+# region, the DB write endpoint), never structural config like replica
+# counts, which lives in Git overlays. Built from this env's
+# group_vars `cluster_config` mapping, plus `cluster_config_tofu_outputs`
+# (a mapping of cluster-config key -> Terraform output name, read live with
+# `tofu output -raw` from `cluster_config_tofu_dir` on the workstation) for
+# values Terraform generates. Every Flux Kustomization that substitutes
+# instance values lists it in postBuild.substituteFrom.
+#
+# Overrides: -e flux_git_url=<url> points the GitRepository at a remote
+# other than git-repository.yaml's own CHANGEME (required — see that file's
+# comment); -e flux_git_branch=<branch> points it at a branch other than
+# git-repository.yaml's own (handy for testing a change on a local harness
+# before merging); -e flux_cluster_path=<path> picks a different entry
+# directory.
+- name: bring Flux up on this cluster
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    flux_operator_version: "0.61.0" # override with -e flux_operator_version=...
+    repo_root: "{{ (playbook_dir ~ '/../../../../..') | realpath }}"
+    flux_instance_file: "{{ repo_root }}/platform/flux/flux-instance.yaml"
+    git_repository_file: "{{ repo_root }}/platform/flux/git-repository.yaml"
+    flux_instance_yaml: "{{ lookup('file', flux_instance_file) }}"
+    git_repository_yaml: "{{ lookup('file', git_repository_file) }}"
+    git_repository_file_obj: "{{ git_repository_yaml | from_yaml }}"
+    effective_git_url: "{{ flux_git_url | default(git_repository_file_obj.spec.url, true) }}"
+    effective_git_branch: "{{ flux_git_branch | default(git_repository_file_obj.spec.ref.branch, true) }}"
+    git_repository_obj: "{{ git_repository_file_obj | combine({'spec': {'url': effective_git_url, 'ref': {'branch': effective_git_branch}}}, recursive=True) }}"
+    effective_cluster_path: "{{ flux_cluster_path | default('config/' ~ scope ~ '/' ~ env_name, true) }}"
+    flux_namespace: "{{ git_repository_obj.metadata.namespace }}"
+    git_secret_name: "{{ git_repository_obj.spec.secretRef.name }}"
+    known_hosts_host: "{{ git_repository_obj.spec.url | regex_replace('^ssh://[^@]+@([^/:]+).*$', '\\1') }}"
+  tasks:
+    - name: summary
+      debug:
+        msg:
+          - "cluster:    {{ cluster_name }} ({{ scope }})"
+          - "flux ns:    {{ flux_namespace }}"
+          - "git secret: {{ git_secret_name }} (known_hosts from {{ known_hosts_host }})"
+          - "branch:     {{ effective_git_branch }}"
+          - "entrypoint: ./{{ effective_cluster_path }}"
+
+    - name: fail closed rather than point Flux at the CHANGEME placeholder url
+      fail:
+        msg:
+          - "git-repository.yaml's url is still CHANGEME"
+          - "pass -e flux_git_url=<your remote>, e.g. ssh://git@github.com/<you>/platform-deployment.git"
+      when: effective_git_url == 'CHANGEME'
+
+    # Flux builds a directory with no kustomization.yaml by including every
+    # YAML file in it, so any .yaml here is the entry point; normally that's
+    # cluster.<env_name>.yaml.
+    - name: this environment's entry directory has Flux Kustomizations in this checkout
+      find:
+        paths: "{{ repo_root }}/{{ effective_cluster_path }}"
+        patterns: "*.yaml,*.yml"
+      delegate_to: localhost
+      become: false
+      register: entry_files
+
+    - name: fail closed rather than point Flux at a path that doesn't exist
+      fail:
+        msg:
+          - "no YAML files in {{ effective_cluster_path }}/ in this checkout"
+          - "create config/<scope>/<env>/cluster.<env>.yaml (see config/README.md), or pass -e flux_cluster_path=<path>"
+      when: entry_files.matched == 0
+
+    - name: Terraform-generated cluster-config values (read on the workstation; tofu state isn't on this host)
+      command: "tofu -chdir={{ repo_root }}/{{ cluster_config_tofu_dir }} output -raw {{ item.value }}"
+      loop: "{{ (cluster_config_tofu_outputs | default({})) | dict2items }}"
+      loop_control:
+        label: "{{ item.key }} <- tofu output {{ item.value }}"
+      delegate_to: localhost
+      become: false
+      register: tofu_values
+      changed_when: false
+
+    - name: fail closed rather than stage an empty Terraform-generated value
+      fail:
+        msg:
+          - "tofu output {{ item.item.value }} (for cluster-config key {{ item.item.key }}) is empty"
+          - "has config/terraform/gcp been applied? (the DR-replica designation that populates db_write_endpoint runs inside that same apply)"
+      loop: "{{ tofu_values.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      when: item.stdout | trim | length == 0
+
+    - name: the assembled cluster-config data (every value a string, as Flux substitution requires)
+      set_fact:
+        cluster_config_data: >-
+          {{ dict((cluster_config | default({'cluster_name': cluster_name})) | dict2items
+                  | map(attribute='key')
+                  | zip((cluster_config | default({'cluster_name': cluster_name})) | dict2items
+                        | map(attribute='value') | map('string')))
+             | combine(dict(tofu_values.results | default([]) | map(attribute='item.key')
+                            | zip(tofu_values.results | default([]) | map(attribute='stdout') | map('trim')))) }}
+    - name: the deploy key path to use
+      set_fact:
+        effective_deploy_key_path: "{{ deploy_key_path | default(lookup('env', 'HOME') ~ '/.ssh/platform-deployment', true) }}"
+
+    - name: deploy key exists on this workstation
+      stat:
+        path: "{{ effective_deploy_key_path }}"
+      delegate_to: localhost
+      become: false
+      register: deploy_key_stat
+
+    - name: a read-only deploy key is required
+      fail:
+        msg:
+          - "no private key at {{ effective_deploy_key_path }}"
+          - "pass -e deploy_key_path=<path>, or generate one and prove it's read-only first:"
+          - "  ssh-keygen -t ed25519 -C flux-{{ inventory_dir | basename }} -f {{ effective_deploy_key_path }} -N ''"
+          - "  gh repo deploy-key add {{ effective_deploy_key_path }}.pub --repo <you>/<repo> --title <title>"
+          - "  git push --dry-run   # using that key — must succeed with 'ERROR: deploy key ... read-only'"
+      when: not deploy_key_stat.stat.exists
+
+    - name: namespace {{ flux_namespace }}
+      shell: set -o pipefail; {{ kubectl }} create namespace {{ flux_namespace }} --dry-run=client -o yaml | {{ kubectl }} apply -f -
+      args:
+        executable: /bin/bash
+      register: ns
+      changed_when: "'created' in ns.stdout"
+
+    - name: "{{ flux_namespace }}/cluster-config ConfigMap"
+      command: "{{ kubectl }} apply -f -"
+      args:
+        stdin: "{{ {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'cluster-config', 'namespace': flux_namespace}, 'data': cluster_config_data} | to_json }}"
+      register: cluster_config_apply
+      changed_when: "'created' in cluster_config_apply.stdout or 'configured' in cluster_config_apply.stdout"
+
+    - name: install or upgrade flux-operator {{ flux_operator_version }}
+      command: >-
+        helm upgrade --install flux-operator oci://ghcr.io/controlplaneio-fluxcd/charts/flux-operator
+        --version {{ flux_operator_version }}
+        --namespace {{ flux_namespace }}
+      environment:
+        KUBECONFIG: /var/lib/vcluster/kubeconfig.yaml
+      register: flux_operator_install
+      changed_when: "'has been upgraded' in flux_operator_install.stdout or 'has been installed' in flux_operator_install.stdout"
+
+    - name: apply the FluxInstance
+      command: "{{ kubectl }} apply -f -"
+      args:
+        stdin: "{{ flux_instance_yaml }}"
+      register: flux_instance_apply
+      changed_when: "'created' in flux_instance_apply.stdout or 'configured' in flux_instance_apply.stdout"
+
+    - name: wait for the FluxInstance to be ready
+      command: "{{ kubectl }} wait --for=condition=ready --timeout=300s fluxinstance/flux -n {{ flux_namespace }}"
+      changed_when: false
+
+    - name: known_hosts entry for {{ known_hosts_host }}
+      command: "ssh-keyscan -t ecdsa,ed25519,rsa {{ known_hosts_host }}"
+      register: keyscan
+      changed_when: false
+      retries: 5
+      delay: 5
+      until: keyscan.rc == 0 and keyscan.stdout | length > 0
+
+    - name: stage and create the git deploy-key Secret
+      no_log: true
+      block:
+        - name: copy the private key to a transient path on the control-plane host
+          copy:
+            src: "{{ effective_deploy_key_path }}"
+            dest: /root/.platform-deployment-git-key
+            mode: "0600"
+
+        - name: "{{ flux_namespace }}/{{ git_secret_name }}"
+          shell: >-
+            set -o pipefail;
+            {{ kubectl }} create secret generic {{ git_secret_name }}
+            --namespace {{ flux_namespace }}
+            --from-file=identity=/root/.platform-deployment-git-key
+            --from-literal=known_hosts='{{ keyscan.stdout }}'
+            --dry-run=client -o yaml | {{ kubectl }} apply -f -
+          args:
+            executable: /bin/bash
+          register: git_secret
+          changed_when: "'created' in git_secret.stdout or 'configured' in git_secret.stdout"
+      always:
+        - name: remove the transient private key from the host
+          file:
+            path: /root/.platform-deployment-git-key
+            state: absent
+
+    - name: apply the GitRepository (branch {{ effective_git_branch }})
+      command: "{{ kubectl }} apply -f -"
+      args:
+        stdin: "{{ git_repository_obj | to_json }}"
+      register: git_repository_apply
+      changed_when: "'created' in git_repository_apply.stdout or 'configured' in git_repository_apply.stdout"
+
+    # The one Flux object this play applies by hand. It syncs this
+    # environment's entry directory, which lists every other Kustomization,
+    # so adding/removing/changing one is a Git change, not a rerun of this
+    # play. prune: true means removing a component from the entry directory
+    # deletes it (and everything it applied) from the cluster.
+    - name: apply the root entrypoint Kustomization (./{{ effective_cluster_path }})
+      command: "{{ kubectl }} apply -f -"
+      args:
+        stdin: >-
+          {{ {'apiVersion': 'kustomize.toolkit.fluxcd.io/v1', 'kind': 'Kustomization',
+              'metadata': {'name': 'entrypoint', 'namespace': flux_namespace},
+              'spec': {'interval': '5m0s', 'path': './' ~ effective_cluster_path, 'prune': true,
+                       'sourceRef': {'kind': 'GitRepository', 'name': git_repository_obj.metadata.name}}} | to_json }}
+      register: entrypoint_apply
+      changed_when: "'created' in entrypoint_apply.stdout or 'configured' in entrypoint_apply.stdout"
+
+    # Fails fast only on a failure about the revision the GitRepository holds
+    # for this branch: after a branch change the entrypoint still shows the
+    # old revision's status until Flux fetches the new one, and Flux also
+    # reports "source not fetched yet" as ArtifactFailed, so neither the
+    # reason alone nor the first status seen can be trusted.
+    - name: wait for the entrypoint to apply this environment's Kustomizations (fails fast on a bad path or a build error)
+      shell: |
+        set -u
+        k() { {{ kubectl }} -n {{ flux_namespace }} "$@" 2>/dev/null; }
+        for _ in $(seq 60); do
+          src=$(k get gitrepository {{ git_repository_obj.metadata.name }} -o jsonpath='{.status.artifact.revision}')
+          tried=$(k get kustomization entrypoint -o jsonpath='{.status.lastAttemptedRevision}')
+          ready=$(k get kustomization entrypoint -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+          reason=$(k get kustomization entrypoint -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}')
+          msg=$(k get kustomization entrypoint -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')
+          if [ -n "$src" ] && [ "${src%%@*}" = "{{ effective_git_branch }}" ] && [ "$tried" = "$src" ]; then
+            if [ "$ready" = True ]; then echo "Ready at $src"; exit 0; fi
+            case "$reason:$msg" in
+              BuildFailed:*|*"path not found"*) echo "entrypoint failed at $src: $reason: $msg" >&2; exit 1 ;;
+            esac
+          fi
+          sleep 5
+        done
+        echo "entrypoint not Ready after 300s (source ${src:-none}, attempted ${tried:-none}): $reason: $msg" >&2
+        exit 1
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: result
+      debug:
+        msg:
+          - "flux-operator {{ flux_operator_version }} + FluxInstance ready in {{ flux_namespace }}"
+          - "cluster-config, GitRepository ({{ effective_git_branch }}) and entrypoint (./{{ effective_cluster_path }}) applied; the rest reconciles from Git"
+          - "watch it: config/ansible/play {{ scope }}/{{ inventory_dir | basename }} cluster/status"

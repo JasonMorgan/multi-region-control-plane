@@ -1,0 +1,45 @@
+# Pairs with tasks/platform-gateway-login.yml, included in a caller's own
+# always: block. Deletes this run's own transient admin login AccessKey —
+# access keys don't expire on their own, so leaving this unrun would
+# accumulate one more "admin-password-*" entry on the platform every
+# rerun. Best-effort (ignore_errors) throughout, so a
+# cleanup hiccup never masks the actual result of the work this is
+# paired with — the 20-day TTL on this key is the real backstop regardless
+# of whether this cleanup runs.
+#
+# Requires admin_access_key (from tasks/platform-gateway-login.yml) and
+# loft_svc/kubectl already in scope. Not used by admin-session-key.yml —
+# that key is deliberately meant to persist past the play.
+- name: this run's own admin login key, so it can be deleted below instead of left to its 20-day TTL
+  shell: >-
+    set -o pipefail;
+    curl -sk --max-time 15
+    -H 'Authorization: Bearer {{ admin_access_key }}'
+    'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/users/admin/accesskeys'
+  args:
+    executable: /bin/bash
+  register: admin_keys_raw
+  changed_when: false
+  no_log: true
+  ignore_errors: true
+
+- name: its name (the login task above just created it — the newest one is ours)
+  set_fact:
+    admin_login_key_name: >-
+      {{ ((admin_keys_raw.stdout | from_json)['accessKeys'] | sort(attribute='metadata.creationTimestamp'))[-1].metadata.name }}
+  when: admin_keys_raw is succeeded and (admin_keys_raw.stdout | default('', true) | length > 0)
+  no_log: true
+  ignore_errors: true
+
+- name: delete it
+  shell: >-
+    set -o pipefail;
+    curl -sk --max-time 15 -X DELETE
+    -H 'Authorization: Bearer {{ admin_access_key }}'
+    'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/ownedaccesskeys/{{ admin_login_key_name }}'
+  args:
+    executable: /bin/bash
+  when: admin_login_key_name is defined
+  changed_when: true
+  no_log: true
+  ignore_errors: true

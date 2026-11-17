@@ -1,0 +1,7 @@
+# GCP profile: auto-unseal with the shared Cloud KMS key from
+# config/terraform/gcp/kms.tf. ${gcp_project_id} comes from cluster-config.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - seal-configmap.yaml

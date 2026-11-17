@@ -1,0 +1,62 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: vcluster-platform
+  namespace: vcluster-platform
+spec:
+  values:
+    # One pod per control-plane node (base's anti-affinity), and a PDB now
+    # that there's more than one replica.
+    replicaCount: 3
+    podDisruptionBudget:
+      create: true
+    persistence:
+      enabled: false
+    multiRegion:
+      enabled: true
+      host: "${regional_host}"
+      region: "${region}"
+    tls:
+      enabled: true
+      # Issued by the cert-manager-issuer Flux Kustomization
+      # (platform/cert-manager-issuer/).
+      secret: vcluster-platform-tls
+    # Reloader (platform/reloader/) restarts the Platform when the TLS
+    # Secret above rotates. Meaningless without tls.enabled, so the two are
+    # set together.
+    annotations:
+      reloader.stakater.com/auto: "true"
+    # Cloud SQL Auth Proxy, passwordless:
+    # - --auto-iam-authn logs in as an IAM database user using the node's
+    #   own service account;
+    # - --impersonate-service-account makes both regions connect as the same
+    #   shared identity (platform-kine-shared), so config.database.dataSource
+    #   below is byte-identical in both regions, which prevents the
+    #   cross-region config restart loop (see config/terraform/gcp/iam.tf);
+    # - ${db_write_endpoint} is Cloud SQL's PSA write-endpoint DNS name,
+    #   which always points at the current primary, so a switchover or
+    #   replica failover needs no change here. It's a Terraform output (config/terraform/gcp/outputs.tf),
+    #   written into cluster-config by cluster/flux-bootstrap.
+    # Pinned proxy: github.com/GoogleCloudPlatform/cloud-sql-proxy v2.26.2
+    # (2026-10-14). Check for a newer/CVE-fixed release before reusing long
+    # term.
+    sidecarContainers:
+      - name: cloud-sql-proxy
+        image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.26.2
+        args:
+          - --structured-logs
+          - --auto-iam-authn
+          - --private-ip
+          - --port=5432
+          - --impersonate-service-account=platform-kine-shared@${gcp_project_id}.iam.gserviceaccount.com
+          - ${db_write_endpoint}
+        securityContext:
+          runAsNonRoot: true
+    config:
+      loftHost: "${loft_host}"
+      # No password: the proxy sidecar above authenticates. The "@" in the
+      # IAM user name is percent-encoded so the URL's user/host split is
+      # unambiguous.
+      database:
+        enabled: true
+        dataSource: "postgres://platform-kine-shared%40${gcp_project_id}.iam@localhost:5432/loft?sslmode=disable"

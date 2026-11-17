@@ -1,0 +1,36 @@
+# Regional-only scale-tuning profiles, applied by tasks/common-setup.yml
+# (via `scale_profile` in an env's group_vars/all.yml) when a Regional
+# control plane needs to carry a large number of private GPU/CPU worker
+# nodes (see docs/architecture.md's "Scale tuning" section).
+#
+# These numbers come from vcluster's own sizing-and-performance.mdx
+# guidance (P5/P6 resource profiles) plus etcd/CoreDNS/konnectivity
+# replica counts sized proportionally for a 3000-node target. There is no
+# vcluster-published "tested to exactly N real nodes" ceiling — this is
+# best-available configuration guidance, not a verified number. Re-check
+# CoreDNS/konnectivity sizing against the current coredns-scaling.mdx at
+# implementation/test time rather than trusting these defaults blindly.
+#
+# Deliberately excludes VCLUSTER_PHYSICAL_CLIENT_QPS/_BURST — that's syncer
+# tuning for vcluster-on-host-cluster mode and doesn't apply to standalone's
+# embedded control plane. Do not add it here.
+single-node:
+  cpu: "2"
+  memory: "4Gi"
+  gomemlimit: "3500MiB"
+  coredns_replicas: 1
+  konnectivity_agent_replicas: 1
+
+p5:
+  cpu: "16"
+  memory: "32Gi"
+  gomemlimit: "28000MiB"
+  coredns_replicas: 6
+  konnectivity_agent_replicas: 6
+
+p6:
+  cpu: "32"
+  memory: "64Gi"
+  gomemlimit: "58000MiB"
+  coredns_replicas: 10
+  konnectivity_agent_replicas: 10

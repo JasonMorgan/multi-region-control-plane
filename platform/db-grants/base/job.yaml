@@ -1,0 +1,45 @@
+# See kustomization.yaml. Overlays add PGHOST and DB_IAM_USERS (and, on
+# GCP, the cloud-sql-proxy sidecar).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-grants
+  namespace: vcluster-platform
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        app: db-grants
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: grants
+          image: postgres:16
+          command: ["sh", "/scripts/grants.sh"]
+          env:
+            - name: PGDATABASE
+              value: loft
+            - name: PGPORT
+              value: "5432"
+            - name: PGSSLMODE
+              value: disable
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: db-superuser
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-superuser
+                  key: password
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+          securityContext:
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: script
+          configMap:
+            name: db-grants-script

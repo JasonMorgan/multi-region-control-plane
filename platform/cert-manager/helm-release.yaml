@@ -1,0 +1,31 @@
+# CRDs installed via the chart (crds.enabled) rather than a separate step,
+# matching loft-enterprise's own cert-manager ArgoCDApplicationTemplate.
+# replicaCount: 1: nothing here needs an HA cert-manager yet.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cert-manager
+  namespace: cert-manager
+spec:
+  interval: 5m0s
+  timeout: 15m0s
+  targetNamespace: cert-manager
+  storageNamespace: cert-manager
+  releaseName: cert-manager
+  install:
+    createNamespace: true
+  chart:
+    spec:
+      chart: cert-manager
+      # Same pin loft-enterprise's own cert-manager ArgoCDApplicationTemplate
+      # default uses (pkg/defaults/argocdtemplates/common/cert-manager.yaml) —
+      # reusing an already-vetted first-party pin.
+      version: "v1.20.3"
+      sourceRef:
+        kind: HelmRepository
+        name: jetstack
+        namespace: cert-manager
+  values:
+    crds:
+      enabled: true
+    replicaCount: 1

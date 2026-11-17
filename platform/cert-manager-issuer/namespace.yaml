@@ -1,0 +1,14 @@
+# Declares the vcluster-platform namespace this Kustomization's own
+# Certificate lives in, so cert-manager-issuer no longer needs a
+# dependsOn: vcluster-platform just to guarantee the namespace exists —
+# see the cert-manager-issuer Kustomization's comment (GCP entry points) on
+# why that dependency was
+# a deadlock: Platform's Deployment health check requires the TLS secret
+# this Kustomization creates, so "Platform healthy" waiting on "cert
+# issued" waiting on "Platform healthy" never resolves. Plain, idempotent
+# apply — safe for both this Kustomization and vcluster-platform's Helm
+# release to create the same namespace object.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vcluster-platform

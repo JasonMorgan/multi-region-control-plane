@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Set explicitly (not left to Ansible's cwd-relative ansible.cfg discovery)
+# so this wrapper behaves identically no matter what directory it's called
+# from — see ansible.cfg's own comment for why this file exists.
+export ANSIBLE_CONFIG="$HERE/ansible.cfg"
+
+targets() { find "$HERE" -mindepth 4 -maxdepth 4 -path "*/envs/*" -name inventory.ini \
+              | sed "s|^$HERE/||; s|/envs/|/|; s|/inventory.ini$||" | sort; }
+plays()   { { (cd "$HERE/$1/playbooks" 2>/dev/null && find . -mindepth 2 -name '*.yml')
+              (cd "$HERE/common/playbooks" 2>/dev/null && find . -mindepth 2 -name '*.yml'); } \
+            | sed 's|^\./||; s|\.yml$||' | sort -u; }
+
+usage() {
+  echo "usage: config/ansible/play <scope>/<env> <app>/<action> [ansible-playbook args]" >&2
+  echo "targets: $(targets | paste -sd' ' -)" >&2
+  if [ -n "${1:-}" ]; then
+    echo "plays:   $(plays "$1" | paste -sd' ' -)" >&2
+  fi
+  exit 2
+}
+
+TARGET="${1:-}"; PLAY="${2:-}"
+SCOPE="${TARGET%%/*}"; ENV_NAME="${TARGET#*/}"
+[ -n "$TARGET" ] && [ "$SCOPE" != "$ENV_NAME" ] || usage
+INVENTORY="$HERE/$SCOPE/envs/$ENV_NAME/inventory.ini"
+[ -f "$INVENTORY" ] || usage
+
+[ -n "$PLAY" ] || usage "$SCOPE"
+shift 2
+
+PLAYBOOK="$HERE/$SCOPE/playbooks/${PLAY%.yml}.yml"
+[ -f "$PLAYBOOK" ] || PLAYBOOK="$HERE/common/playbooks/${PLAY%.yml}.yml"
+[ -f "$PLAYBOOK" ] || { echo "no playbook '$PLAY' for scope '$SCOPE'" >&2; usage "$SCOPE"; }
+
+exec ansible-playbook -i "$INVENTORY" "$PLAYBOOK" "$@"

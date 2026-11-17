@@ -1,0 +1,16 @@
+# Installed unconditionally on every Global cluster, same "shared add-on
+# installed everywhere by default" precedent as platform/argocd/ and
+# platform/cert-manager/ — a generic controller with no per-cluster
+# config, harmless where no Deployment opts in via its
+# `reloader.stakater.com/auto` annotation (only vcluster-platform's
+# HelmRelease will, and only once GCP's TLS Secret actually exists — see
+# platform/vcluster-platform/overlays/gcp/).
+# Plain Kustomize build (kustomize.config.k8s.io) — not to be confused with
+# the Flux Kustomization (in each environment's config/<scope>/<env>/
+# cluster.<env>.yaml) that points here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - helm-repo.yaml
+  - helm-release.yaml

@@ -1,0 +1,22 @@
+# Applied to both Global and Regional (same file, same source repo — there
+# was never a reason for the two to have different names or secretRef's).
+#
+# Point this at your own remote with -e flux_git_url=<url> on
+# cluster/flux-bootstrap (same pattern as that play's flux_git_branch
+# override) rather than editing url below — that way this tracked file
+# stays CHANGEME and the real remote never needs to be committed. Give the
+# remote a READ-ONLY deploy key (scripts/create-git-deploy-key-secret.sh)
+# and prove it's read-only with `git push --dry-run` before trusting it in
+# a cluster.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: platform-deployment
+  namespace: flux-system
+spec:
+  interval: 1m0s
+  url: CHANGEME
+  ref:
+    branch: main
+  secretRef:
+    name: platform-deployment-git

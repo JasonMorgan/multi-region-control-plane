@@ -1,0 +1,147 @@
+# Two plays: Play 1 installs the seed (today's single-node flow, unchanged
+# at N==1); Play 2 joins every other [control_plane] host one at a time
+# (serial: 1) — vcluster's own HA docs require control-plane joins to
+# happen strictly sequentially, never in parallel. Plays in one playbook
+# file run in order, so Play 1 always finishes before Play 2 starts.
+#
+# This split is also what makes an in-place version upgrade of an HA
+# cluster safe for free, with no extra logic: the seed (always exactly one
+# host) upgrades alone in Play 1, then each joiner upgrades in turn in
+# Play 2's serial: 1 loop — never more than one etcd member restarting at
+# once.
+#
+# At N==1 (today's shape for every env in this repo), [control_plane_seed]
+# and [control_plane] are the same single host, so Play 2's host pattern
+# matches nothing and this is byte-for-byte today's behavior.
+- name: vCluster Standalone control plane (seed)
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    env_name: "{{ inventory_dir | basename }}"
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    kubectl_wait: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml wait
+    release_url: "https://github.com/loft-sh/vcluster/releases/download/{{ vcluster_version }}"
+    # vcluster.yaml.j2 disables controlPlaneLoadBalancer (the daemon_lb_port
+    # listener) for the kube_vip/external_lb HA modes; each control-plane
+    # host then serves the API on its local vcluster proxy at 8443 instead.
+    # daemon_lb keeps controlPlaneLoadBalancer on, like N==1. Readiness
+    # polls must dial whichever port is actually listening, or CNI never
+    # comes up.
+    local_api_port: "{{ 8443 if (groups['control_plane'] | length > 1 and ha_endpoint_mode in ['kube_vip', 'external_lb']) else daemon_lb_port }}"
+    # Cilium gets ONE cluster-wide config, read on every node. In
+    # kube_vip/external_lb HA mode 127.0.0.1:8443 exists only on control-plane
+    # hosts, so workers' cilium-agent would crash-loop ("dial tcp
+    # 127.0.0.1:8443: connection refused"). Use the VIP/external LB there,
+    # which every node can reach. daemon_lb runs a loopback listener on
+    # every node, so 127.0.0.1 works everywhere.
+    local_api_host: "{{ (ha_vip if ha_endpoint_mode == 'kube_vip' else ha_external_endpoint.split(':')[0]) if (groups['control_plane'] | length > 1 and ha_endpoint_mode in ['kube_vip', 'external_lb']) else '127.0.0.1' }}"
+    vcluster_yaml: "{{ lookup('template', playbook_dir ~ '/templates/vcluster.yaml.j2') }}"
+    cilium_values: "{{ lookup('template', playbook_dir ~ '/templates/cilium-values.yaml.j2') }}"
+    install_mode: seed
+  pre_tasks:
+    - name: control_plane_seed is exactly one host, and it's a member of control_plane
+      assert:
+        that:
+          - groups['control_plane_seed'] | length == 1
+          - groups['control_plane_seed'][0] in groups['control_plane']
+        fail_msg: "[control_plane_seed] must name exactly one host, and that host must also be listed in [control_plane]"
+      run_once: true
+
+    - name: an HA endpoint is configured when running more than one control-plane host
+      assert:
+        that:
+          - (ha_endpoint_mode != 'kube_vip') or (ha_vip | default('') | trim | length > 0)
+          - (ha_endpoint_mode != 'external_lb') or (ha_external_endpoint | default('') | trim | length > 0)
+        fail_msg: >-
+          [control_plane] has {{ groups['control_plane'] | length }} hosts, which needs a resolvable
+          endpoint: set ha_vip (ha_endpoint_mode: kube_vip) or ha_external_endpoint
+          (ha_endpoint_mode: external_lb) in this env's group_vars/all.yml
+      when: groups['control_plane'] | length > 1
+      run_once: true
+  tasks:
+    - import_tasks: tasks/common-setup.yml
+
+- name: vCluster Standalone control plane (join additional members)
+  hosts: "control_plane:!control_plane_seed"
+  become: true
+  gather_facts: false
+  serial: 1
+  vars:
+    env_name: "{{ inventory_dir | basename }}"
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    kubectl_wait: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml wait
+    release_url: "https://github.com/loft-sh/vcluster/releases/download/{{ vcluster_version }}"
+    # See the seed play's own local_api_port/local_api_host comments above —
+    # same reasoning.
+    local_api_port: "{{ 8443 if (groups['control_plane'] | length > 1 and ha_endpoint_mode in ['kube_vip', 'external_lb']) else daemon_lb_port }}"
+    local_api_host: "{{ (ha_vip if ha_endpoint_mode == 'kube_vip' else ha_external_endpoint.split(':')[0]) if (groups['control_plane'] | length > 1 and ha_endpoint_mode in ['kube_vip', 'external_lb']) else '127.0.0.1' }}"
+    vcluster_yaml: "{{ lookup('template', playbook_dir ~ '/templates/vcluster.yaml.j2') }}"
+    cilium_values: "{{ lookup('template', playbook_dir ~ '/templates/cilium-values.yaml.j2') }}"
+    install_mode: join
+    seed_host: "{{ groups['control_plane_seed'][0] }}"
+  pre_tasks:
+    # Minted fresh on every run of this play, even a converge-only rerun of
+    # an already-joined host — simplest correct thing; an unused short-lived
+    # (1h) token left over is harmless. Whether it's actually *used* is
+    # decided inside common-setup.yml's skip_vcluster logic.
+    - name: mint a short-lived control-plane join token on the seed
+      command: /var/lib/vcluster/bin/vcluster-cli token create --control-plane --expires=1h
+      delegate_to: "{{ seed_host }}"
+      register: _minted_join_token_raw
+      changed_when: false
+      no_log: true
+
+    # `token create` prints a helper command, not a bare token, e.g.
+    # `curl -fsSLk "https://<endpoint>:8443/node/join?token=<token>" | sh -`.
+    # Pull the token out of the URL's query string.
+    - name: extract the join token
+      set_fact:
+        join_token: >-
+          {{ _minted_join_token_raw.stdout
+             | regex_search('token=([A-Za-z0-9._-]+)', '\1')
+             | default([], true) | first | default('', true) }}
+      no_log: true
+
+    - name: the minted output looks like a usable token
+      fail:
+        msg: >-
+          vcluster-cli token create did not return a usable token on {{ seed_host }} —
+          its output format may not match what this playbook expects for
+          vcluster_version {{ vcluster_version }}; run it by hand on that host to check
+      when: not (join_token | regex_search('^[A-Za-z0-9._-]{16,}$'))
+  tasks:
+    - import_tasks: tasks/common-setup.yml
+  post_tasks:
+    # Proves real cluster membership from the seed's own vantage point, not
+    # just "my local apiserver answered". Only meaningful when control-plane hosts self-join as Nodes;
+    # see vcluster.yaml.j2/control_plane_join_node for the Regional-at-scale
+    # case where they never do.
+    - name: confirm {{ inventory_hostname }} actually joined (from the seed's perspective)
+      when: control_plane_join_node | default(true) | bool
+      block:
+        - name: poll the seed's view of cluster nodes until this host appears
+          command: "{{ kubectl }} get nodes --no-headers"
+          delegate_to: "{{ seed_host }}"
+          register: seed_nodes_view
+          changed_when: false
+          retries: "{{ (ha_join_timeout | default(600) | int) // 10 }}"
+          delay: 10
+          until: seed_nodes_view.rc == 0 and inventory_hostname in seed_nodes_view.stdout
+      rescue:
+        - name: joiner's kubelet log
+          command: journalctl -u kubelet --no-pager -n 100
+          register: joiner_kubelet_log
+          changed_when: false
+          failed_when: false
+        - name: "{{ inventory_hostname }} never showed up as a Node from the seed's perspective"
+          fail:
+            msg: "{{ joiner_kubelet_log.stdout_lines }}"
+
+    # Idempotent and harmless to repeat per joiner (a few extra rollouts
+    # across a 3-node join is cheap) — simpler and more robust than trying
+    # to detect "the last joiner" from group/list position.
+    - name: restart CoreDNS to spread replicas across the larger member set
+      command: "{{ kubectl }} -n kube-system rollout restart deployment coredns"
+      delegate_to: "{{ seed_host }}"
+      changed_when: true

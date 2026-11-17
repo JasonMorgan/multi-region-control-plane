@@ -1,0 +1,55 @@
+# One Argo CD instance for the whole fleet, installed once on Global —
+# never stand up a second one on Regional or inside a tenant, see
+# docs/argocd-integration.md. configs.cm.accounts / configs.rbac below
+# create the "vcluster-platform" service account and role Platform
+# authenticates as; config/ansible/global/playbooks/platform/argocd-connector.yml
+# mints that account's API token and stages the connector Secret once this
+# HelmRelease is healthy — never commit the token itself (CLAUDE.md).
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: argocd
+  namespace: argocd
+spec:
+  interval: 5m0s
+  timeout: 15m0s
+  targetNamespace: argocd
+  storageNamespace: argocd
+  releaseName: argocd
+  install:
+    createNamespace: true
+  chart:
+    spec:
+      chart: argo-cd
+      version: "10.8.3"
+      sourceRef:
+        kind: HelmRepository
+        name: argo
+        namespace: argocd
+  values:
+    # Predictable service name (argocd-server) instead of depending on
+    # whether "argocd" is read as containing the chart name "argo-cd" —
+    # config/ansible/global/playbooks/platform/argocd-connector.yml hardcodes
+    # that DNS name when it stages the connector Secret.
+    fullnameOverride: argocd
+    dex:
+      enabled: false
+    notifications:
+      enabled: false
+    configs:
+      params:
+        server.insecure: true
+      cm:
+        accounts.vcluster-platform: apiKey
+      rbac:
+        policy.csv: |
+          p, role:vcluster-platform, clusters, get, *, allow
+          p, role:vcluster-platform, clusters, create, *, allow
+          p, role:vcluster-platform, clusters, update, *, allow
+          p, role:vcluster-platform, clusters, delete, *, allow
+          p, role:vcluster-platform, applications, get, */*, allow
+          p, role:vcluster-platform, applications, create, */*, allow
+          p, role:vcluster-platform, applications, update, */*, allow
+          p, role:vcluster-platform, applications, delete, */*, allow
+          p, role:vcluster-platform, applications, sync, */*, allow
+          g, vcluster-platform, role:vcluster-platform

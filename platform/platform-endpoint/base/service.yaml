@@ -1,0 +1,23 @@
+# The NodePort Service that exposes the Platform externally. targetPort
+# 10443 is the Platform's own fixed HTTPS port.
+#
+# overlays/gcp patches nodePort off of 443 and adds
+# externalTrafficPolicy/healthCheckNodePort — see that overlay's comment
+# for why, and config/terraform/gcp/loadbalancer.tf for the LB that
+# targets it through each node's per-zone instance group.
+apiVersion: v1
+kind: Service
+metadata:
+  name: loft-endpoint
+  namespace: vcluster-platform
+spec:
+  type: NodePort
+  selector:
+    app: loft
+    release: vcluster-platform
+  ports:
+    - name: https
+      port: 443
+      targetPort: 10443
+      nodePort: 443
+      protocol: TCP

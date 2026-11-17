@@ -1,0 +1,25 @@
+# Local overrides — never commit real values or secrets
+.env
+
+# .terraform.lock.hcl is deliberately NOT ignored — OpenTofu/Terraform's own
+# guidance is to commit it, so provider version/hash selection stays
+# reproducible across machines.
+**/.terraform/
+
+# config/terraform/gcp/ — instance-specific values, local state (no remote
+# backend by default; see README.md's "State" section), and the optional
+# remote-backend pointer file if one is ever added.
+config/terraform/gcp/terraform.tfvars
+config/terraform/gcp/backend.hcl
+config/terraform/gcp/*tfplan*
+config/terraform/gcp/*.tfstate
+config/terraform/gcp/*.tfstate.*
+
+# Real deployments get a fresh set of IPs on every `tofu apply` from
+# scratch, so these churn on every rerun and aren't meaningful to version
+# control (inventory.ini.example is the committed CHANGEME template).
+config/ansible/global/envs/gcp*/inventory.ini
+
+# kubeconfigs pulled down from a control-plane cluster
+*.kubeconfig
+kubeconfig*.yaml

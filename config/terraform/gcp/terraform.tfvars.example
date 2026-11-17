@@ -1,0 +1,21 @@
+# Copy to terraform.tfvars (gitignored) before running tofu.
+# Everything with a default in variables.tf is optional here — only the
+# four required variables below (no default) must be set.
+
+# Required — no default:
+project_id      = "CHANGEME"
+domain          = "CHANGEME.example.com"
+iap_ssh_members = ["user:CHANGEME@example.com"]
+acme_email      = "CHANGEME@example.com"
+
+# Optional — shown here at their current default values, override if needed:
+# machine_type      = "e2-standard-4"
+# boot_disk_size_gb = 60
+# nodes_per_region  = 3
+# zones_per_region  = ["a", "b", "c"]
+# db_tier           = "db-perf-optimized-N-2" # UNVERIFIED — confirm with `gcloud sql tiers list` first, see variables.tf
+# db_disk_size_gb   = 100
+# regions = {
+#   region-a = { region = "us-east4",    subnet_cidr = "10.80.0.0/20" }
+#   region-b = { region = "us-central1", subnet_cidr = "10.81.0.0/20" }
+# }

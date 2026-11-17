@@ -1,0 +1,9 @@
+# GCP-only: listed by the GCP entry points
+# (config/global/gcp-*/cluster.gcp-*.yaml). ${gcp_project_id}, ${domain} and
+# ${acme_email} come from the per-cluster cluster-config ConfigMap.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - cluster-issuers.yaml
+  - certificate.yaml

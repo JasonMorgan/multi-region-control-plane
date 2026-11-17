@@ -1,0 +1,51 @@
+# Applied to both Global and Regional (one file, no per-scope differences).
+# No spec.sync: the GitRepository/Kustomization objects are hand-applied
+# separately so Flux never holds a key that could let it reconfigure itself.
+apiVersion: fluxcd.controlplane.io/v1
+kind: FluxInstance
+metadata:
+  name: flux
+  namespace: flux-system
+  annotations:
+    fluxcd.controlplane.io/reconcileEvery: "1h"
+spec:
+  distribution:
+    version: "2.x"
+    registry: "ghcr.io/fluxcd"
+  components:
+    - source-controller
+    - kustomize-controller
+    - helm-controller
+    - notification-controller
+  wait: true
+  kustomize:
+    patches:
+      # Required for any Kustomization whose spec.kubeConfig points at
+      # Platform's own HTTP gateway (docs/argocd-integration.md): the
+      # gateway's loft Service serves a self-signed cert whose SANs are
+      # hardcoded to the `loft` namespace (localhost/loft.loft/loft.loft.svc/
+      # loft.loft.svc.cluster.local only), which never matches this repo's
+      # actual vcluster-platform namespace or the clusterIP Flux has to
+      # dial — so real TLS verification has no valid hostname to check
+      # against. kustomize-controller disables insecure-skip-tls-verify in
+      # a remote kubeconfig by default (Flux calls this flag unsafe for
+      # production). Enabled here because this is a lab environment; a
+      # production setup should issue a matching cert instead.
+      - target:
+          kind: Deployment
+          name: kustomize-controller
+        patch: |
+          - op: add
+            path: /spec/template/spec/containers/0/args/-
+            value: --insecure-kubeconfig-tls=true
+          # Strict postBuild substitution: a ${var} that none of a
+          # Kustomization's substituteFrom sources defines fails the build
+          # instead of silently rendering as an empty string. With one
+          # per-cluster cluster-config ConfigMap feeding every Kustomization
+          # (config/README.md), a missing key would otherwise ship a broken
+          # value (an empty KMS project, an empty hostname) with no error
+          # anywhere. Use ${var:=default} for a value that's genuinely
+          # optional.
+          - op: add
+            path: /spec/template/spec/containers/0/args/-
+            value: --feature-gates=StrictPostBuildSubstitutions=true

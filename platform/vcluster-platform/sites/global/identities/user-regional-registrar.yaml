@@ -1,0 +1,19 @@
+# Technical identity a Regional cluster presents (PLATFORM_ACCESS_KEY) to
+# self-register, once you add one (see README's "Extending this
+# template"). Its key is minted on demand by platform/access-key.
+apiVersion: management.loft.sh/v1
+kind: User
+metadata:
+  name: regional-registrar
+spec:
+  username: regional-registrar
+  # Required by the management API's User validation ("subject is
+  # required"); no SSO identity exists for an access-key-only account, so
+  # subject == username, the convention the bootstrap admin uses.
+  subject: regional-registrar
+  displayName: Regional Registrar
+  description: >-
+    Technical identity scoped to connecting new clusters. No human
+    login; access-key only.
+  clusterRoles:
+    - name: regional-cluster-registrar

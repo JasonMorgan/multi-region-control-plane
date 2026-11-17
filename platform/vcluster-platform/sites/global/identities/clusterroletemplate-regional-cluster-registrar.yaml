@@ -1,0 +1,28 @@
+# Minimal permissions for a connected cluster (e.g. a Regional you add
+# later, via its own cluster/register play) to self-register: create
+# itself as a Cluster, read back its own connect accesskey. No built-in role fits:
+# loft-clusters-creator can't read the clusters/accesskey subresource.
+#
+# management.loft.sh/v1, not storage.loft.sh/v1: with
+# config.database.enabled the storage group isn't served at all, not even
+# through the gateway (platform/access-key's header has the evidence).
+apiVersion: management.loft.sh/v1
+kind: ClusterRoleTemplate
+metadata:
+  name: regional-cluster-registrar
+spec:
+  displayName: "Regional Cluster Registrar"
+  description: >-
+    Minimal permissions for a connected cluster to self-register:
+    create itself as a Cluster, read back its own connect accesskey.
+    Narrower than the built-in loft-clusters-creator role, which
+    cannot read the accesskey subresource.
+  management: true
+  clusterRoleTemplate:
+    rules:
+      - apiGroups: ["management.loft.sh"]
+        resources: ["clusters", "clusteraccesses"]
+        verbs: ["create"]
+      - apiGroups: ["management.loft.sh"]
+        resources: ["clusters/accesskey"]
+        verbs: ["get"]

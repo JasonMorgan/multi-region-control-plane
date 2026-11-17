@@ -1,0 +1,4 @@
+- import_playbook: ../../../common/playbooks/host/setup.yml
+- import_playbook: ../../../common/playbooks/cluster/setup.yml
+- import_playbook: ../../../common/playbooks/cluster/kubeconfig.yml
+- import_playbook: ../platform/secrets.yml

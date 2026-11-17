@@ -1,0 +1,41 @@
+# 3-node Standalone HA via daemon_lb: platform-region-a-0 is the seed, -1/-2
+# join via common/playbooks/cluster/setup.yml's second play (serial: 1).
+# The nodes come from config/terraform/gcp's compute.tf;
+# scripts/gcp-tofu-to-inventory.sh writes this file from tofu output.
+#
+# No node has an external IP; IAP is the only way in:
+#   1. ansible_host is the GCE instance NAME, passed as %h to the
+#      ProxyCommand, which needs a name `gcloud` can resolve.
+#   2. ansible_user comes from OS Login, not "ubuntu":
+#        gcloud compute os-login describe-profile --format='value(posixAccounts[0].username)'
+#   3. The ProxyCommand opens a fresh IAP tunnel per connection (no local
+#      port, so CLAUDE.md's stale-tunnel gotcha doesn't apply). Run
+#      `gcloud compute ssh <instance> --tunnel-through-iap --zone=<zone>`
+#      once first: it proves IAP access and creates
+#      ~/.ssh/google_compute_engine.
+#
+# Gotcha: each node is in a different zone, and the ProxyCommand's --zone
+# is fixed per string. Set ansible_ssh_common_args on every host line, never
+# once at the group level, or every host outside that one zone fails to
+# connect with no obvious error.
+#
+# node_ip is the internal IP (etcd/control-plane advertise address).
+[control_plane]
+platform-region-a-0 ansible_host=platform-region-a-0 node_ip=CHANGEME ansible_ssh_common_args='-o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ProxyCommand="gcloud compute start-iap-tunnel %h %p --listen-on-stdin --zone=us-east4-a --project=CHANGEME"' # tofu -chdir=config/terraform/gcp output -json node_internal_ips | jq -r '."region-a-0"'
+platform-region-a-1 ansible_host=platform-region-a-1 node_ip=CHANGEME ansible_ssh_common_args='-o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ProxyCommand="gcloud compute start-iap-tunnel %h %p --listen-on-stdin --zone=us-east4-b --project=CHANGEME"' # tofu -chdir=config/terraform/gcp output -json node_internal_ips | jq -r '."region-a-1"'
+platform-region-a-2 ansible_host=platform-region-a-2 node_ip=CHANGEME ansible_ssh_common_args='-o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ProxyCommand="gcloud compute start-iap-tunnel %h %p --listen-on-stdin --zone=us-east4-c --project=CHANGEME"' # tofu -chdir=config/terraform/gcp output -json node_internal_ips | jq -r '."region-a-2"'
+
+[control_plane_seed]
+platform-region-a-0
+
+[control_plane:vars]
+ansible_user=CHANGEME # gcloud compute os-login describe-profile --format='value(posixAccounts[0].username)'
+ansible_ssh_private_key_file=~/.ssh/google_compute_engine
+ansible_python_interpreter=/usr/bin/python3
+ansible_pipelining=true
+# GCE's metadata-server resolver handles both public and *.internal /
+# googleapis.com names (Private Google Access).
+dns_servers=169.254.169.254
+# The GCP project ID, templated into group_vars/all.yml so that tracked file
+# stays CHANGEME-free. Same value as --project above and terraform.tfvars.
+gcp_project_id=CHANGEME

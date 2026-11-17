@@ -1,0 +1,57 @@
+# Confirms vCluster Platform is licensed (at least one management.loft.sh/v1
+# Feature reporting status: active) — used by the local-VM rebuild scripts
+# right after Flux installs the chart, so an unlicensed/misconfigured
+# install is caught immediately rather than surfacing later as a confusing
+# downstream failure.
+#
+# Goes through the platform gateway (see tasks/platform-gateway-login.yml)
+# from the control-plane host: the loft Service's ClusterIP isn't routable
+# from the workstation, and `kubectl proxy`'s service path strips the
+# Authorization header.
+- name: confirm vCluster Platform is licensed (at least one Feature active)
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    platform_namespace: vcluster-platform
+  tasks:
+    - import_tasks: tasks/platform-gateway-login.yml
+
+    # admin_access_key block + cleanup: see tasks/platform-gateway-login.yml.
+    - name: check licensing through the gateway
+      block:
+        - name: the platform's Features, through the gateway
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 15
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/features
+          args:
+            executable: /bin/bash
+          register: features_raw
+          until: (features_raw.stdout | from_json)['items'] | default([]) | selectattr('status.status', 'defined') | selectattr('status.status', 'equalto', 'active') | list | length > 0
+          retries: 12
+          delay: 5
+          changed_when: false
+          no_log: true
+
+        - name: the active count
+          set_fact:
+            active_feature_count: >-
+              {{ (features_raw.stdout | from_json)['items']
+                 | selectattr('status.status', 'defined')
+                 | selectattr('status.status', 'equalto', 'active')
+                 | list | length }}
+
+        - name: at least one feature must be active
+          fail:
+            msg: "no active features found after waiting — platform may still be unlicensed"
+          when: active_feature_count | int == 0
+
+        - name: licensed
+          debug:
+            msg: "licensed: {{ active_feature_count }} features active"
+
+      always:
+        - import_tasks: tasks/platform-gateway-login-cleanup.yml

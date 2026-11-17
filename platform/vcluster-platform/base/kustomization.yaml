@@ -1,0 +1,9 @@
+# Plain Kustomize build (kustomize.config.k8s.io) — not to be confused with
+# the Flux Kustomization (in each environment's config/<scope>/<env>/
+# cluster.<env>.yaml) that points here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - helm-repo.yaml
+  - helm-release.yaml

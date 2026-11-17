@@ -1,0 +1,15 @@
+# Platform identities (management.loft.sh Users and ClusterRoleTemplates),
+# applied by the vcluster-platform-identities Flux Kustomization through
+# the Platform's HTTP gateway as the flux-platform identity
+# (platform/flux-gateway-kubeconfig).
+# Declarations only: AccessKeys can't be declared (the Platform generates
+# every key), so minting one stays an Ansible play, e.g.
+# platform/access-key for regional-registrar.
+#
+# flux-platform itself is deliberately not here: a prune must never be able
+# to delete the identity Flux applies with.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - clusterroletemplate-regional-cluster-registrar.yaml
+  - user-regional-registrar.yaml

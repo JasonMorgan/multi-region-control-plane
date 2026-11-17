@@ -1,0 +1,17 @@
+# The database GRANTs the Platform needs, as a Job that runs before its
+# first start. The overlays/gcp overlay says how to reach the database and
+# which users to grant: Cloud SQL through a cloud-sql-proxy native
+# sidecar, the built-in postgres user, the shared kine IAM user.
+# The Flux Kustomization runs with force: true, so a change to the Job
+# (including this script, through the generated ConfigMap's name hash)
+# recreates it and the grants run again.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - externalsecret.yaml
+  - job.yaml
+configMapGenerator:
+  - name: db-grants-script
+    namespace: vcluster-platform
+    files:
+      - grants.sh

@@ -1,0 +1,10 @@
+# OpenBao HA (3 replicas, Raft). Not deployable on its own: the
+# overlays/gcp overlay adds the openbao-seal ConfigMap (Cloud KMS
+# auto-unseal).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - helm-repo.yaml
+  - helm-release.yaml
+  - selfinit-configmap.yaml

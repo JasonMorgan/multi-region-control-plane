@@ -1,0 +1,158 @@
+# Mints the AccessKey that Regional's cluster/register play presents to
+# self-register with this Global platform. On demand: run it only when
+# registering a Regional, not as part of building Global. Generated here,
+# not a caller-supplied value (see the mint task's comment), so it is shown
+# once, like the admin password: see CLAUDE.md's Secrets section.
+#
+# Deliberately not vcluster-platform-admin: a dedicated User carrying only
+# the create-cluster/read-its-own-accesskey permissions register.yml
+# actually needs. No built-in ClusterRoleTemplate covers that gap — the
+# closest, loft-clusters-creator, grants create on clusters but not get on
+# clusters/accesskey, so a narrow custom role is used instead of
+# reaching for loft-management-admin's wildcard. That User and role are
+# declared in Git (platform/vcluster-platform/sites/global/identities/) and applied by Flux;
+# this play only waits for them and mints the key. Everything goes through
+# the platform gateway; see tasks/platform-gateway-login.yml for why.
+- name: mint the connected-cluster registration AccessKey (regional-registrar, platform-generated key)
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    platform_namespace: vcluster-platform
+  tasks:
+    - name: wait for Flux's vcluster-platform Kustomization to report Ready (installs the loft Deployment/Service this play talks to)
+      command: >-
+        {{ kubectl }} wait kustomization.kustomize.toolkit.fluxcd.io/vcluster-platform
+        -n flux-system --for=condition=Ready --timeout=600s
+      changed_when: false
+
+    - import_tasks: tasks/platform-gateway-login.yml
+
+    # admin_access_key block + cleanup: see tasks/platform-gateway-login.yml.
+    - name: mint regional-registrar's AccessKey through the gateway
+      block:
+        # A successful login proves the gateway is up; this confirms
+        # management.loft.sh specifically is served before relying on it.
+        - name: wait for management.loft.sh to be served through the platform gateway
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 15 -o /dev/null -w '%{http_code}'
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1
+          args:
+            executable: /bin/bash
+          register: management_api
+          until: management_api.stdout == '200'
+          retries: 30
+          delay: 10
+          changed_when: false
+          no_log: true
+
+        # Flux's vcluster-platform-identities Kustomization creates the
+        # User; wait for it before minting.
+        - name: wait for Flux to create the regional-registrar User (vcluster-platform-identities)
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 15 -o /dev/null -w '%{http_code}'
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/users/regional-registrar'
+          args:
+            executable: /bin/bash
+          register: registrar_user
+          until: registrar_user.stdout == '200'
+          retries: 60
+          delay: 10
+          changed_when: false
+          no_log: true
+
+        # An OwnedAccessKey has no TTL, so minting on every rerun would pile
+        # up permanently valid keys. Skip minting if one already exists.
+        - name: does regional-registrar already have an AccessKey?
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 15
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/users/regional-registrar/accesskeys'
+          args:
+            executable: /bin/bash
+          register: existing_registrar_keys
+          changed_when: false
+          no_log: true
+
+        - name: how many
+          set_fact:
+            existing_registrar_key_count: "{{ (existing_registrar_keys.stdout | from_json)['accessKeys'] | default([]) | length }}"
+
+        # -e force_remint=true: delete every existing regional-registrar
+        # AccessKey first, so the mint task below actually runs.
+        - name: delete each existing regional-registrar AccessKey (force_remint)
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 15 -X DELETE
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/ownedaccesskeys/{{ item.metadata.name }}'
+          args:
+            executable: /bin/bash
+          loop: "{{ (existing_registrar_keys.stdout | from_json)['accessKeys'] | default([]) }}"
+          loop_control:
+            label: "{{ item.metadata.name }}"
+          when: (force_remint | default(false) | bool) and existing_registrar_key_count | int > 0
+          changed_when: true
+
+        - name: existing_registrar_key_count is 0 now (force_remint just deleted them all)
+          set_fact:
+            existing_registrar_key_count: "0"
+          when: (force_remint | default(false) | bool) and existing_registrar_key_count | int > 0
+
+        - name: skip minting — regional-registrar already has an AccessKey
+          debug:
+            msg: "regional-registrar already has {{ existing_registrar_key_count }} access key(s) staged — leaving as-is. There's no API to read an existing key's value back; delete it via the platform UI/API first to force a remint."
+          when: existing_registrar_key_count | int > 0
+
+        # No reachable Platform API accepts a caller-chosen AccessKey value
+        # for another user: ownedaccesskeys and resetaccesskeys both generate
+        # a random key server-side, and storage.loft.sh/v1's AccessKey (the
+        # only type with a settable spec.key) is not served. So mint one and
+        # print it once.
+        - name: mint a Login AccessKey for regional-registrar (server-generated)
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 20 -X POST
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            -H 'Content-Type: application/json'
+            --data '{{ owned_access_key_request | to_json }}'
+            -w '\n%{http_code}'
+            'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/ownedaccesskeys'
+          args:
+            executable: /bin/bash
+          vars:
+            owned_access_key_request:
+              apiVersion: management.loft.sh/v1
+              kind: OwnedAccessKey
+              spec:
+                user: regional-registrar
+                displayName: "regional-registrar-key"
+                type: "Login"
+          register: registrar_key
+          changed_when: registrar_key.stdout_lines[-1] is match('^2')
+          failed_when: registrar_key.stdout_lines[-1] is not match('^2')
+          no_log: true
+          when: existing_registrar_key_count | int == 0
+
+        - name: the generated key, parsed out of the response
+          set_fact:
+            regional_registrar_key: "{{ (registrar_key.stdout_lines[:-1] | join('\n') | from_json).spec.key }}"
+          no_log: true
+          when: existing_registrar_key_count | int == 0
+
+        - name: next
+          debug:
+            msg:
+              - "regional-registrar-key generated (scoped: create-cluster + read-own-accesskey only, not admin)"
+              - "shown once, store it now: {{ regional_registrar_key }}"
+              - "Regional's cluster/register play needs this value: export PLATFORM_ACCESS_KEY=<the key above>, or -e platform_access_key=..."
+          when: existing_registrar_key_count | int == 0
+
+      always:
+        - import_tasks: tasks/platform-gateway-login-cleanup.yml

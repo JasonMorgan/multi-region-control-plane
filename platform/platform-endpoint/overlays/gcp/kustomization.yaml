@@ -1,0 +1,48 @@
+# GCP fronts this Service with a real LB
+# (config/terraform/gcp/loadbalancer.tf) that can
+# pick which node to send a connection to — so externalTrafficPolicy:
+# Local is safe here (the LB's health check keeps traffic off nodes with no
+# local Platform pod) and worth having: it avoids kube-proxy rerouting +
+# SNAT'ing every connection to whichever node happens to run the pod,
+# which otherwise loses the real client IP and adds a hop for the
+# exec/logs/watch streams loadbalancer.tf's 1h idle timeout exists for.
+#
+# nodePort moves off 443 to 30443 (the default NodePort range) since
+# that's no longer required once Local policy makes the health check hit
+# kube-proxy's own per-node endpoint (healthCheckNodePort: 30444, pinned
+# rather than left to dynamic allocation so Terraform has a stable port to
+# target) instead of the Service port directly. See
+# config/ansible/global/envs/gcp_region_a|gcp_region_b/group_vars/all.yml's
+# node_port_range, which no longer needs to dip below 30000 for GCP.
+#
+# type: LoadBalancer, not NodePort — verified against a real cluster
+# (global/local, k8s v1.36.2): the API server rejects healthCheckNodePort
+# outright ("may only be set when type is 'LoadBalancer' and
+# externalTrafficPolicy is 'Local'") on a NodePort Service. No
+# cloud-controller-manager will ever fulfill status.loadBalancer here (this
+# isn't GKE) — type: LoadBalancer is used purely to unlock
+# healthCheckNodePort/Local semantics, same nodePort/targetPort as before.
+# It'll sit permanently "pending" for an external IP, which is fine: GCP's
+# own LB (loadbalancer.tf) is wired to the nodePort directly, not to this
+# Service's (nonexistent) status.loadBalancer.ingress.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - target:
+      kind: Service
+      name: loft-endpoint
+    patch: |-
+      - op: replace
+        path: /spec/type
+        value: LoadBalancer
+      - op: replace
+        path: /spec/ports/0/nodePort
+        value: 30443
+      - op: add
+        path: /spec/externalTrafficPolicy
+        value: Local
+      - op: add
+        path: /spec/healthCheckNodePort
+        value: 30444

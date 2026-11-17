@@ -1,0 +1,81 @@
+# Prints the one thing the rest of this sequence never shows together: the
+# reachable platform URL next to the admin login. The URL only exists once
+# cluster/flux-bootstrap has installed the chart (loft-router-domain is
+# created by vCluster Platform itself, not staged by Ansible), and
+# platform/secrets.yml's own reveal happens earlier in the run and scrolls
+# off — so this reads both secrets back live instead of relying on either
+# earlier play's output.
+#
+# loft-router-domain is only ever created when LOFT_HOST is unset — it's
+# the chart's built-in *.loft.host router, which is the loft binary's own
+# behavior, not something this chart's templates create directly.
+# multiRegion.enabled: true sets config.loftHost (and so LOFT_HOST)
+# explicitly, so the Secret is never created at all. Fall back to reading the configured
+# LOFT_HOST straight off the Deployment in that case.
+- name: surface the platform URL and admin credentials
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    platform_namespace: vcluster-platform
+  tasks:
+    - name: wait for Flux's vcluster-platform Kustomization to report Ready
+      command: >-
+        {{ kubectl }} wait kustomization.kustomize.toolkit.fluxcd.io/vcluster-platform
+        -n flux-system --for=condition=Ready --timeout=600s
+      changed_when: false
+
+    - name: does the router-assigned domain Secret exist?
+      command: "{{ kubectl }} -n {{ platform_namespace }} get secret loft-router-domain -o name"
+      register: router_domain_secret
+      changed_when: false
+      failed_when: false
+
+    - name: the router-assigned domain
+      shell: >-
+        set -o pipefail;
+        {{ kubectl }} -n {{ platform_namespace }} get secret loft-router-domain
+        -o jsonpath='{.data.domain}' | base64 -d
+      args:
+        executable: /bin/bash
+      register: router_domain
+      changed_when: false
+      when: router_domain_secret.rc == 0
+
+    - name: "the configured LOFT_HOST (multiRegion.enabled=true sets this explicitly instead of the router auto-generating a domain)"
+      shell: >-
+        {{ kubectl }} -n {{ platform_namespace }} get deploy loft
+        -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="LOFT_HOST")].value}'
+      args:
+        executable: /bin/bash
+      register: configured_loft_host
+      changed_when: false
+      when: router_domain_secret.rc != 0
+
+    - name: the platform host to report
+      set_fact:
+        platform_host_display: "{{ router_domain.stdout if router_domain_secret.rc == 0 else configured_loft_host.stdout }}"
+
+    - name: a reachable host must have been found one way or the other
+      fail:
+        msg: "neither loft-router-domain nor a configured LOFT_HOST was found — can't determine the platform URL"
+      when: platform_host_display | length == 0
+
+    - name: the admin password
+      shell: >-
+        set -o pipefail;
+        {{ kubectl }} -n {{ platform_namespace }} get secret vcluster-platform-admin
+        -o jsonpath='{.data.password}' | base64 -d
+      args:
+        executable: /bin/bash
+      register: admin_password
+      changed_when: false
+      no_log: true
+
+    - name: platform ready
+      debug:
+        msg:
+          - "Platform URL:   https://{{ platform_host_display }}"
+          - "Admin username: admin"
+          - "Admin password: {{ admin_password.stdout }}"

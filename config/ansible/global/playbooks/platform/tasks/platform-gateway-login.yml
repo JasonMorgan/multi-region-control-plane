@@ -1,0 +1,69 @@
+# Logs into Platform's HTTP gateway as the bootstrap admin and mints a real
+# admin AccessKey. Shared by every play that talks to the management API.
+#
+# Why the gateway, not raw kubectl: with config.database.enabled: true,
+# loft runs its own private embedded control plane, so management.loft.sh
+# objects are never served on the host cluster's API. The gateway
+# (/kubernetes/management/apis/...) proxies to whichever apiserver backs the
+# running loft process, so it works the same in every deployment mode.
+# storage.loft.sh/v1 is not served in that mode at all, not even through
+# the gateway; use management.loft.sh/v1.
+#
+# Callers put everything that uses admin_access_key in one block whose
+# always: section imports tasks/platform-gateway-login-cleanup.yml, so the
+# transient login key is deleted however the block turns out.
+#
+# Callers must already define `kubectl` and `platform_namespace` (every
+# one does). Produces `admin_access_key`, a real AccessKey that does NOT
+# expire on its own — pair this with
+# tasks/platform-gateway-login-cleanup.yml in your own always: block
+# unless, like admin-session-key.yml, you deliberately want this key to
+# persist past the play.
+#
+# Waits for the Platform first, so any caller can run straight after
+# platform/secrets instead of failing on a Service that isn't there yet.
+- name: wait for Flux's vcluster-platform Kustomization to report Ready
+  command: >-
+    {{ kubectl }} wait kustomization.kustomize.toolkit.fluxcd.io/vcluster-platform
+    -n flux-system --for=condition=Ready --timeout=600s
+  changed_when: false
+
+- name: the loft Service's in-cluster address
+  command: "{{ kubectl }} -n {{ platform_namespace }} get svc loft -o jsonpath={.spec.clusterIP}"
+  register: loft_svc
+  changed_when: false
+
+- name: the bootstrap admin password (platform/secrets.yml staged this; it's a plain Secret, visible on the host cluster regardless of embedded-apiserver mode)
+  shell: >-
+    set -o pipefail;
+    {{ kubectl }} -n {{ platform_namespace }} get secret vcluster-platform-admin
+    -o jsonpath='{.data.password}' | base64 -d
+  args:
+    executable: /bin/bash
+  register: admin_password
+  changed_when: false
+  no_log: true
+
+# Retries past a transient 401/connection-refused: pods may still be
+# starting even after the Kustomization reports Ready.
+- name: log into the platform gateway as the bootstrap admin (mints a real admin AccessKey, same as a human login)
+  shell: >-
+    set -o pipefail;
+    curl -sk --max-time 15 -X POST
+    -H 'Content-Type: application/json'
+    --data '{"username":"admin","password":"{{ admin_password.stdout }}"}'
+    -w '\n%{http_code}'
+    https://{{ loft_svc.stdout }}/auth/password/login
+  args:
+    executable: /bin/bash
+  register: admin_login
+  changed_when: false
+  no_log: true
+  until: admin_login.stdout_lines[-1] == '200'
+  retries: 30
+  delay: 10
+
+- name: the admin access key, parsed out of the login response
+  set_fact:
+    admin_access_key: "{{ (admin_login.stdout_lines[:-1] | join('\n') | from_json).accessKey }}"
+  no_log: true

@@ -1,0 +1,7 @@
+# No Namespace here: platform/argocd owns the argocd namespace, and this
+# Kustomization dependsOn it (see the env entry files).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - secretstore.yaml
+  - externalsecret.yaml

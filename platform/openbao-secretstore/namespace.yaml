@@ -1,0 +1,11 @@
+# Declares the vcluster-platform namespace this Kustomization's own
+# SecretStore/ExternalSecret live in (SecretStore is namespace-scoped — we
+# chose this over ClusterSecretStore since vcluster-platform is the only
+# consumer namespace today, narrower blast radius). Same "plain, idempotent
+# apply, safe alongside every other Kustomization/HelmRelease that also
+# creates this namespace" precedent as platform/cert-manager-issuer/
+# namespace.yaml.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vcluster-platform

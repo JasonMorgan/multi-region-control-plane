@@ -1,0 +1,14 @@
+# GCP multi-region profile (gcp_region_a, gcp_region_b): 3 replicas per
+# region, both regions sharing one Cloud SQL database through the Cloud SQL
+# Auth Proxy (IAM auth, no password anywhere), TLS from cert-manager, and
+# Reloader restarting the Platform when that cert rotates.
+#
+# Instance scalars come from the per-cluster cluster-config ConfigMap:
+# ${loft_host}, ${regional_host}, ${region}, ${gcp_project_id},
+# ${db_write_endpoint}. Everything else here is the same in both regions.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - path: values.yaml

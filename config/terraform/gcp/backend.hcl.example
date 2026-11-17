@@ -1,0 +1,8 @@
+# Copy to backend.hcl (gitignored) and fill in the real bucket name, then:
+#   tofu init -backend-config=backend.hcl
+#
+# The bucket itself is created by scripts/gcp-backend-bootstrap.sh (not by
+# this Terraform root — a backend can't create the bucket it's about to
+# store its own state in). That script prints the exact bucket name to put
+# here once it's done.
+bucket = "CHANGEME-tofu-state"

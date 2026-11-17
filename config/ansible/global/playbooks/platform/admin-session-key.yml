@@ -1,0 +1,106 @@
+# Mints a real admin Login AccessKey and prints it (shown once), so the
+# operator's own workstation can `vcluster platform login <host> --access-key
+# <key>` for general CLI usability (docker registry access, etc.) and use
+# the key directly as a bearer token against the real, documented
+# management API: `kubectl --server https://<host>/kubernetes/management
+# --token <key> ...` or plain `curl -H "Authorization: Bearer <key>"
+# https://<host>/kubernetes/management/apis/...` (vcluster.com's own
+# multi-region "Access the management API" docs).
+#
+# **Do NOT use the `vcluster platform login` kubeconfig context this also
+# sets up (e.g. `vcluster-platform_loft-cluster`) for creating or managing
+# objects**: that context's server is
+# `https://<host>/kubernetes/cluster/<name>`, a raw passthrough into that
+# cluster's own embedded storage, not the management API. An object created
+# through it can succeed yet be invisible to the real management API, with
+# no controller ever acting on it. It's fine for read-only inspection of a specific registered
+# cluster's own raw state, never for anything meant to trigger real
+# business logic.
+#
+# Not deleted automatically — this key is meant to be used interactively
+# from the workstation, unlike the ephemeral per-task keys other plays
+# mint-use-delete within one run. Delete it via the platform UI or a
+# follow-up DELETE once the local session is done with it.
+- name: mint an admin Login AccessKey for the operator's own workstation
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    platform_namespace: vcluster-platform
+  tasks:
+    # No cleanup import: this key is meant to persist past the play.
+    - import_tasks: tasks/platform-gateway-login.yml
+
+    - name: mint a real, named AccessKey for the operator's workstation session
+      shell: >-
+        set -o pipefail;
+        curl -sk --max-time 20 -X POST
+        -H 'Authorization: Bearer {{ admin_access_key }}'
+        -H 'Content-Type: application/json'
+        --data '{{ owned_access_key_request | to_json }}'
+        -w '\n%{http_code}'
+        'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/ownedaccesskeys'
+      args:
+        executable: /bin/bash
+      vars:
+        owned_access_key_request:
+          apiVersion: management.loft.sh/v1
+          kind: OwnedAccessKey
+          spec:
+            user: admin
+            displayName: "operator-workstation-session"
+            type: "Login"
+      register: session_key_raw
+      changed_when: session_key_raw.stdout_lines[-1] is match('^2')
+      failed_when: session_key_raw.stdout_lines[-1] is not match('^2')
+      no_log: true
+
+    - name: the generated key, parsed out
+      set_fact:
+        operator_session_key: "{{ (session_key_raw.stdout_lines[:-1] | join('\n') | from_json).spec.key }}"
+      no_log: true
+
+    # Same lookup as platform/summary.yml: loft_svc is only the in-cluster
+    # ClusterIP, not a host `vcluster platform login` can reach, so read the
+    # real external one back live rather than printing a placeholder.
+    - name: does the router-assigned domain Secret exist?
+      command: "{{ kubectl }} -n {{ platform_namespace }} get secret loft-router-domain -o name"
+      register: router_domain_secret
+      changed_when: false
+      failed_when: false
+
+    - name: the router-assigned domain
+      shell: >-
+        set -o pipefail;
+        {{ kubectl }} -n {{ platform_namespace }} get secret loft-router-domain
+        -o jsonpath='{.data.domain}' | base64 -d
+      args:
+        executable: /bin/bash
+      register: router_domain
+      changed_when: false
+      when: router_domain_secret.rc == 0
+
+    - name: "the configured LOFT_HOST (multiRegion.enabled=true sets this explicitly instead of the router auto-generating a domain)"
+      shell: >-
+        {{ kubectl }} -n {{ platform_namespace }} get deploy loft
+        -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="LOFT_HOST")].value}'
+      args:
+        executable: /bin/bash
+      register: configured_loft_host
+      changed_when: false
+      when: router_domain_secret.rc != 0
+
+    - name: the platform host to report
+      set_fact:
+        platform_host_display: "{{ (router_domain.stdout if router_domain_secret.rc == 0 else configured_loft_host.stdout) | default('', true) }}"
+
+    - name: next
+      debug:
+        msg:
+          - "admin session AccessKey generated (full admin rights — delete it when done)"
+          - "shown once, store it now: {{ operator_session_key }}"
+          - >-
+            then: vcluster platform login
+            https://{{ platform_host_display if platform_host_display | length > 0 else "<this cluster's loft_host>" }}
+            --access-key <the key above>

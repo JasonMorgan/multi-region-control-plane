@@ -1,0 +1,97 @@
+- name: platform cluster status
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+  tasks:
+    - name: units
+      command: systemctl is-active vcluster.service vcluster-daemon.service kubelet.service containerd.service
+      register: units
+      changed_when: false
+      failed_when: false
+
+    - name: disk
+      shell: df -h / /var/lib/containerd /opt/local-path-provisioner 2>/dev/null | awk '!seen[$0]++'
+      register: disk
+      changed_when: false
+      failed_when: false
+
+    - name: memory
+      shell: free -h
+      register: memory
+      changed_when: false
+      failed_when: false
+
+    - name: nodes
+      command: "{{ kubectl }} get nodes -o wide"
+      register: nodes
+      changed_when: false
+      failed_when: false
+
+    - name: pods that are not Running or Completed
+      shell: >-
+        set -o pipefail;
+        {{ kubectl }} get pods -A --no-headers
+        | awk '$4 != "Running" && $4 != "Completed"' || true
+      args:
+        executable: /bin/bash
+      register: unhealthy
+      changed_when: false
+      failed_when: false
+
+    - name: flux kustomizations (if Flux is installed here)
+      command: "{{ kubectl }} -n flux-system get kustomizations -o wide"
+      register: kustomizations
+      changed_when: false
+      failed_when: false
+
+    # member_count compares this host's own view of cluster size against
+    # the inventory. When control_plane_join_node is false (Regional at
+    # scale — see vcluster.yaml.j2), control-plane hosts never register as
+    # Nodes, so that comparison isn't meaningful there; fall back to the
+    # etcd health endpoint instead, since that's the signal that actually
+    # reflects control-plane membership in that case.
+    - name: etcd health (used when control-plane hosts don't self-join as Nodes)
+      command: "{{ kubectl }} get --raw /healthz/etcd"
+      register: etcd_health
+      changed_when: false
+      failed_when: false
+      when: not (control_plane_join_node | default(true) | bool)
+
+    - name: member count vs inventory
+      set_fact:
+        member_count_line: >-
+          {{ (nodes.stdout_lines | length) ~ ' Ready/registered nodes vs ' ~ (groups['control_plane'] | length) ~ ' inventoried control-plane hosts'
+             if (control_plane_join_node | default(true) | bool)
+             else 'control_plane_join_node=false — etcd health: ' ~ (etcd_health.stdout | default('unreachable', true)) }}
+
+    # run_once + hostvars, not a per-host task, so this appears exactly once
+    # in the combined summary below rather than once per control-plane host.
+    # Deliberately ansible_play_hosts, not groups['control_plane'] — the
+    # latter is the full inventory group regardless of --limit, so a host
+    # excluded (e.g. down and deliberately --limit'd out during a real
+    # outage drill, the exact scenario this check exists for) still has no
+    # populated hostvars.nodes, and the map('extract', ...) blows up with
+    # "has no attribute 'nodes'" instead of the warning this task is meant
+    # to give.
+    - name: cross-host agreement on cluster membership (a cheap split-brain/partition signal — never fails, only warns)
+      debug:
+        msg: >-
+          {{ 'all ' ~ (ansible_play_hosts | length) ~ ' control-plane hosts agree on `kubectl get nodes`'
+             if (ansible_play_hosts | map('extract', hostvars, ['nodes', 'stdout']) | list | unique | length <= 1)
+             else 'WARNING: control-plane hosts disagree on `kubectl get nodes` — possible split-brain or partial outage: '
+                  ~ (ansible_play_hosts | map('extract', hostvars, ['nodes', 'stdout']) | list | unique | length) ~ ' distinct views' }}
+      run_once: true
+      when: ansible_play_hosts | length > 1
+
+    - name: status
+      debug:
+        msg: >-
+          {{ ['== units'] + units.stdout_lines
+             + ['', '== disk'] + disk.stdout_lines
+             + ['', '== memory'] + memory.stdout_lines
+             + ['', '== nodes'] + nodes.stdout_lines
+             + ['', '== member count'] + [member_count_line]
+             + ['', '== pods not Running/Completed'] + (unhealthy.stdout_lines | default(['none']))
+             + ['', '== flux kustomizations'] + (kustomizations.stdout_lines if kustomizations.rc == 0 else ['flux-system not installed here']) }}

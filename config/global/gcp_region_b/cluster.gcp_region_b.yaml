@@ -1,0 +1,273 @@
+# Flux entry point for gcp_region_b (Global, GCP multi-region). Synced by
+# the root "entrypoint" Kustomization that cluster/flux-bootstrap applies, so
+# changes here reach the cluster from Git alone. Instance values come from the
+# cluster-config ConfigMap (config/ansible/global/envs/gcp_region_b/
+# group_vars/all.yml's cluster_config). See config/README.md.
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: vcluster-platform
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: openbao-secretstore
+    - name: db-grants
+    - name: cert-manager-issuer
+  interval: 5m0s
+  path: ./platform/vcluster-platform/overlays/gcp
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-config
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: loft
+      namespace: vcluster-platform
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cert-manager
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  path: ./platform/cert-manager
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: cert-manager
+      namespace: cert-manager
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: cert-manager-webhook
+      namespace: cert-manager
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: cert-manager-cainjector
+      namespace: cert-manager
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cert-manager-issuer
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cert-manager
+  interval: 5m0s
+  path: ./platform/cert-manager-issuer
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-config
+  healthChecks:
+    - apiVersion: cert-manager.io/v1
+      kind: Certificate
+      name: vcluster-platform-tls
+      namespace: vcluster-platform
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: reloader
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  path: ./platform/reloader
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: reloader
+      namespace: reloader
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: external-secrets
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  path: ./platform/external-secrets
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: external-secrets
+      namespace: external-secrets
+---
+# OpenBao HA, Cloud KMS auto-unseal (overlays/gcp); see config/README.md.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: openbao
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  path: ./platform/openbao/overlays/gcp
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-config
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: StatefulSet
+      name: openbao
+      namespace: openbao
+---
+# OpenBao -> admin/license Secrets; see config/README.md.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: openbao-secretstore
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: openbao
+    - name: external-secrets
+  interval: 5m0s
+  path: ./platform/openbao-secretstore
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  healthChecks:
+    - apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      name: vcluster-platform-admin
+      namespace: vcluster-platform
+    - apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      name: vcluster-platform-license
+      namespace: vcluster-platform
+---
+# NodePort Service the external LB targets; see config/README.md.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: platform-endpoint
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: vcluster-platform
+  interval: 5m0s
+  path: ./platform/platform-endpoint/overlays/gcp
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: argocd
+  namespace: flux-system
+spec:
+  interval: 5m0s
+  path: ./platform/argocd
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: argocd-server
+      namespace: argocd
+---
+# Argo CD repo credentials from OpenBao; see config/README.md.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: argocd-repo-credentials
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: argocd
+    - name: openbao
+    - name: external-secrets
+  interval: 5m0s
+  path: ./platform/argocd-repo-credentials
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  healthChecks:
+    - apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      name: platform-deployment-repo
+      namespace: argocd
+---
+# Applied through the Platform gateway; see config/README.md.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: vcluster-platform-identities
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: vcluster-platform
+  interval: 5m0s
+  path: ./platform/vcluster-platform/sites/global/identities
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  kubeConfig:
+    secretRef:
+      name: flux-gateway-kubeconfig
+---
+# Database GRANTs Job; see config/README.md.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: db-grants
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: openbao-secretstore
+  interval: 5m0s
+  timeout: 10m0s
+  path: ./platform/db-grants/overlays/gcp
+  prune: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: platform-deployment
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-config
+  healthChecks:
+    - apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      name: db-superuser
+      namespace: vcluster-platform
+    - apiVersion: batch/v1
+      kind: Job
+      name: db-grants
+      namespace: vcluster-platform

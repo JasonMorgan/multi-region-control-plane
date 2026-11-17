@@ -1,0 +1,156 @@
+# Declarative self-initialization
+# (https://openbao.org/docs/configuration/self-init/): on first start with empty storage, openbao-0
+# initializes itself and runs these requests, auto-unseals (the profile's
+# seal), and revokes the root token it used. No root token or recovery keys
+# are ever handed to anyone.
+#
+# Only the first member of a brand-new cluster may self-initialize: parallel
+# self-init can split the Raft cluster (an openbao-0 whose volume is lost
+# comes back as a second, separate cluster). So the server never loads selfinit.hcl directly. The
+# selfinit-gate init container (base helm-release.yaml) copies it into
+# place only when this pod is openbao-0 AND neither openbao-1 nor openbao-2
+# exists yet (a fresh build: OrderedReady creates them only after openbao-0
+# is up). Otherwise it writes an empty file and the pod joins the existing
+# cluster via retry_join.
+#
+# Self-init only ever runs once, on first start; to change anything below on
+# a live OpenBao, make the change through the API (as the admin role) or
+# rebuild. If any request below fails, OpenBao exits and won't retry on the
+# half-initialized storage: test changes against a scratch region first.
+#
+# Break-glass (there are no recovery keys): the `admin` Kubernetes-auth role
+# below. Anyone allowed to mint a token for the openbao/openbao-admin
+# ServiceAccount (cluster-admin) can log in with the admin policy:
+#   JWT=$(kubectl -n openbao create token openbao-admin --duration=10m)
+#   kubectl -n openbao exec -it openbao-0 -- env BAO_ADDR=http://127.0.0.1:8200 \
+#     bao write auth/kubernetes/login role=admin jwt="$JWT"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-selfinit
+  namespace: openbao
+data:
+  selfinit.hcl: |
+    initialize "secrets" {
+      request "enable-kv-v2" {
+        operation = "update"
+        path      = "sys/mounts/secret"
+        data = {
+          type = "kv"
+          options = {
+            version = "2"
+          }
+        }
+      }
+    }
+
+    initialize "policies" {
+      # What External Secrets Operator's vcluster-platform SecretStore
+      # reads: secret/* (the admin password and license today, future
+      # application secrets too).
+      request "vcluster-platform" {
+        operation = "update"
+        path      = "sys/policies/acl/vcluster-platform"
+        data = {
+          policy = <<EOP
+    path "secret/data/*" {
+      capabilities = ["read", "list"]
+    }
+    path "secret/metadata/*" {
+      capabilities = ["read", "list"]
+    }
+    EOP
+        }
+      }
+      # What Argo CD's SecretStore (platform/argocd-repo-credentials/) reads:
+      # only this repo's credentials, nothing else under secret/.
+      request "argocd-repo" {
+        operation = "update"
+        path      = "sys/policies/acl/argocd-repo"
+        data = {
+          policy = <<EOP
+    path "secret/data/github-repo" {
+      capabilities = ["read"]
+    }
+    EOP
+        }
+      }
+      # Operator and break-glass: everything. Gated by Kubernetes RBAC on
+      # minting a token for openbao/openbao-admin.
+      request "admin" {
+        operation = "update"
+        path      = "sys/policies/acl/admin"
+        data = {
+          policy = <<EOP
+    path "*" {
+      capabilities = ["create", "read", "update", "delete", "list", "sudo"]
+    }
+    EOP
+        }
+      }
+    }
+
+    initialize "kubernetes-auth" {
+      request "enable" {
+        operation = "update"
+        path      = "sys/auth/kubernetes"
+        data = {
+          type = "kubernetes"
+        }
+      }
+      # In-cluster: the CA and token-reviewer JWT default to this pod's own
+      # service account (the chart's authDelegator binding grants it
+      # TokenReview), so only the API server address is needed.
+      request "config" {
+        operation = "update"
+        path      = "auth/kubernetes/config"
+        data = {
+          kubernetes_host = "https://kubernetes.default.svc:443"
+        }
+      }
+      # External Secrets Operator's SecretStore
+      # (platform/openbao-secretstore/) logs in as this, read-only.
+      request "role-eso" {
+        operation = "update"
+        path      = "auth/kubernetes/role/eso"
+        data = {
+          bound_service_account_names      = ["openbao-eso"]
+          bound_service_account_namespaces = ["vcluster-platform"]
+          token_policies                   = ["vcluster-platform"]
+          token_ttl                        = "1h"
+        }
+      }
+      # Argo CD's own SecretStore (platform/argocd-repo-credentials/), which
+      # produces its repository Secret. A separate ServiceAccount and role
+      # so the argocd namespace can read only secret/github-repo.
+      request "role-eso-argocd" {
+        operation = "update"
+        path      = "auth/kubernetes/role/eso-argocd"
+        data = {
+          bound_service_account_names      = ["openbao-eso"]
+          bound_service_account_namespaces = ["argocd"]
+          token_policies                   = ["argocd-repo"]
+          token_ttl                        = "1h"
+        }
+      }
+      # Operators (the secrets seed step) and break-glass, see above.
+      request "role-admin" {
+        operation = "update"
+        path      = "auth/kubernetes/role/admin"
+        data = {
+          bound_service_account_names      = ["openbao-admin"]
+          bound_service_account_namespaces = ["openbao"]
+          token_policies                   = ["admin"]
+          token_ttl                        = "15m"
+        }
+      }
+    }
+---
+# The ServiceAccount the `admin` Kubernetes-auth role above is bound to.
+# Nothing runs as it; tokens are minted for it on demand
+# (kubectl create token) by the secrets seed step and for break-glass.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openbao-admin
+  namespace: openbao

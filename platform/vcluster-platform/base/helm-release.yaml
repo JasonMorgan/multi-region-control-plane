@@ -1,0 +1,86 @@
+# vCluster Platform on a Global control plane cluster: the single-node
+# base shape (one replica, embedded kine/sqlite on a PVC, no multi-region,
+# no external database). ../overlays/gcp/ patches this to the multi-region
+# shape (3 replicas, pod anti-affinity + PDB, Cloud SQL); instance-specific
+# scalars (hostnames, project ID, the DB write endpoint) come from the
+# per-cluster `cluster-config` ConfigMap via the Flux Kustomization's
+# postBuild.substituteFrom. See the README's "Repo layout" section.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: vcluster-platform
+  namespace: vcluster-platform
+spec:
+  interval: 5m0s
+  timeout: 15m0s
+  targetNamespace: vcluster-platform
+  # Set explicitly rather than left to helm-controller's default (which
+  # would match anyway) — skipping this has caused a storage-not-found crash.
+  storageNamespace: vcluster-platform
+  releaseName: vcluster-platform
+  install:
+    createNamespace: true
+  chart:
+    spec:
+      chart: vcluster-platform
+      # If you're not already confident in a version bump, try it against
+      # one region first and confirm the verification checklist (README)
+      # before rolling it to the other.
+      version: "4.12.5"
+      sourceRef:
+        kind: HelmRepository
+        name: loft
+        namespace: vcluster-platform
+  values:
+    replicaCount: 1
+    insecureSkipVerify: true
+    # The chart's own PDB default (create: true, minAvailable: 1) blocks
+    # every voluntary eviction at replicaCount 1 (a PDB can never let its
+    # only replica go), so it stays off in the base. The gcp overlay turns
+    # it on alongside replicaCount 3.
+    podDisruptionBudget:
+      create: false
+    envValueFrom:
+      LICENSE_TOKEN:
+        secretKeyRef:
+          name: vcluster-platform-license
+          key: token
+          optional: true
+    admin:
+      create: true
+      username: admin
+      passwordSecretRef:
+        name: vcluster-platform-admin
+        key: password
+    service:
+      type: ClusterIP
+    persistence:
+      # Only backs the embedded kine/sqlite state; overlays that wire
+      # config.database turn this off.
+      enabled: true
+      size: 30Gi
+      storageClassName: local-path
+    # Required for 3 replicas to actually land on 3 separate nodes. Harmless at
+    # replicaCount 1: anti-affinity among a single pod is a no-op. "loft" is
+    # this chart's hardcoded pod label (templates/_helpers.tpl's
+    # loft.fullname), the same label the Flux Kustomization's healthCheck
+    # keys off.
+    affinity:
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app: loft
+            topologyKey: kubernetes.io/hostname
+    multiRegion:
+      enabled: false
+    config:
+      costControl:
+        enabled: false
+      audit:
+        enabled: true
+      # Embedded sqlite/kine. multiRegion.enabled requires an external
+      # database (the chart fails to template otherwise), so overlays that
+      # enable multi-region also enable this.
+      database:
+        enabled: false

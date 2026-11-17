@@ -1,0 +1,45 @@
+# ACME DNS-01 against Cloud DNS, authenticated by the VM's attached service
+# account (config/terraform/gcp/iam.tf's regional_dns_admin): no
+# serviceAccountSecretRef, so cert-manager uses Application Default
+# Credentials from the node's metadata server.
+#
+# Two issuers on purpose: Let's Encrypt production rate-limits duplicate
+# certs per domain per week, so validate the DNS-01 path against staging
+# first. certificate.yaml points at -staging; switch its issuerRef to
+# -production only after a staging cert reaches Ready. Browsers reject the
+# staging cert as untrusted by design.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-staging
+spec:
+  acme:
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+    email: "${acme_email}"
+    privateKeySecretRef:
+      name: letsencrypt-staging-account-key
+    solvers:
+      - dns01:
+          cloudDNS:
+            project: "${gcp_project_id}"
+        selector:
+          dnsZones:
+            - "${domain}"
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-production
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: "${acme_email}"
+    privateKeySecretRef:
+      name: letsencrypt-production-account-key
+    solvers:
+      - dns01:
+          cloudDNS:
+            project: "${gcp_project_id}"
+        selector:
+          dnsZones:
+            - "${domain}"

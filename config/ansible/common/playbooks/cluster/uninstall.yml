@@ -1,0 +1,136 @@
+- name: uninstall vCluster Standalone and its node components
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    crictl: /usr/local/bin/crictl --runtime-endpoint unix:///run/containerd/containerd.sock --timeout 60s
+  tasks:
+    # Two paths: `confirm=<hostname> --limit <hostname>` decommissions exactly
+    # one control-plane member (the original, pre-HA behavior — still the
+    # right tool for removing one bad member from an otherwise-healthy
+    # cluster). `confirm_all=<cluster_name>` is the explicit whole-cluster
+    # teardown: it bypasses the per-host hostname check below so every host
+    # in [control_plane] is destroyed, without needing --limit at all.
+    - name: refuse without an explicit confirmation naming this host (or confirm_all naming the cluster)
+      fail:
+        msg: >-
+          this destroys the cluster on {{ inventory_hostname }}; rerun with
+          -e confirm={{ inventory_hostname }} --limit {{ inventory_hostname }} to remove just this member,
+          or -e confirm_all={{ cluster_name }} (no --limit) to tear down every control-plane host
+      when: >-
+        (confirm is not defined or confirm != inventory_hostname)
+        and (confirm_all is not defined or confirm_all != cluster_name)
+
+    - name: what is running now
+      command: "{{ kubectl }} get pods -A --no-headers"
+      register: pods_before
+      changed_when: false
+      failed_when: false
+
+    - name: about to destroy
+      debug:
+        msg: "{{ pods_before.stdout_lines | default([]) }}"
+
+    - name: stop and disable the node and control-plane units
+      command: systemctl {{ item.action }} {{ item.unit }}
+      loop:
+        - { action: stop, unit: kubelet.service }
+        - { action: disable, unit: kubelet.service }
+        - { action: stop, unit: vcluster-daemon.service }
+        - { action: disable, unit: vcluster-daemon.service }
+        - { action: stop, unit: vcluster.service }
+        - { action: disable, unit: vcluster.service }
+      changed_when: false
+      failed_when: false
+
+    - name: remove every pod sandbox and container from containerd
+      command: "{{ crictl }} {{ item }}"
+      loop:
+        - rmp -fa
+        - rm -fa
+      changed_when: false
+      failed_when: false
+
+    - name: kill leftover control-plane processes
+      command: pkill -f /var/lib/vcluster/bin/
+      changed_when: false
+      failed_when: false
+
+    - name: unmount leftover kubelet and cilium mounts
+      shell: awk '$2 ~ "^/var/lib/kubelet(/|$)" || $2 ~ "^/(var/)?run/cilium(/|$)" {print $2}' /proc/mounts | sort -r | xargs -r -n1 umount -l
+      changed_when: false
+      failed_when: false
+
+    - name: nothing may still be mounted under the directories about to be removed
+      shell: awk '$2 ~ "^/var/lib/kubelet(/|$)" || $2 ~ "^/(var/)?run/cilium(/|$)" || $2 ~ "^/var/lib/vcluster(/|$)" {print $2}' /proc/mounts
+      register: live_mounts
+      changed_when: false
+
+    - name: refuse to remove through live mounts
+      fail:
+        msg: "still mounted: {{ live_mounts.stdout_lines }}"
+      when: live_mounts.stdout_lines | length > 0
+
+    - name: remove the systemd units the installer and the node join created
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/vcluster.service
+        - /etc/systemd/system/vcluster.service.d
+        - /etc/systemd/system/vcluster-daemon.service
+        - /etc/systemd/system/kubelet.service
+        - /etc/systemd/system/kubelet.service.d
+
+    - name: systemd daemon-reload
+      systemd:
+        daemon_reload: true
+
+    - name: remove vCluster, kubelet, etcd and CNI state
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/lib/vcluster
+        - /etc/vcluster
+        - /etc/kubernetes
+        - /var/lib/kubelet
+        - /var/run/kubernetes
+        - /var/lib/etcd
+        - /root/.kube
+        - /root/.vcluster
+        - /etc/cilium
+        - /etc/cni/net.d
+        - /var/lib/cni
+        - /var/run/cilium
+        - /opt/local-path-provisioner
+        - /usr/local/bin/vcluster
+
+    - name: remove CNI interfaces
+      command: ip link del {{ item }}
+      loop:
+        - cni0
+        - flannel.1
+        - cilium_geneve
+        - cilium_vxlan
+        - cilium_host
+        - cilium_net
+      changed_when: false
+      failed_when: false
+
+    - name: what remains
+      shell: |
+        systemctl is-active containerd.service vcluster.service kubelet.service 2>&1 | paste -sd' '
+        ls -d /var/lib/vcluster /etc/vcluster /etc/kubernetes /var/lib/kubelet 2>&1 | paste -sd' '
+        ip -br link | awk '{print $1}' | paste -sd' '
+      register: after
+      changed_when: false
+
+    - name: state after uninstall
+      debug:
+        msg: "{{ after.stdout_lines }}"
+
+    - name: next
+      debug:
+        msg: "containerd, its image store and helm stay; next: config/ansible/play {{ scope }}/{{ inventory_dir | basename }} cluster/setup"

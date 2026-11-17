@@ -1,0 +1,194 @@
+- name: prepare a platform host
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  vars:
+    egress_targets:
+      - https://github.com/loft-sh/vcluster/releases
+      - https://get.helm.sh/
+      - https://helm.cilium.io/index.yaml
+      - https://charts.loft.sh/index.yaml
+      - https://ghcr.io/v2/
+      - https://quay.io/v2/
+      - https://registry-1.docker.io/v2/
+  tasks:
+    - name: summary
+      debug:
+        msg:
+          - "host:    {{ inventory_hostname }} ({{ node_ip | default('no node_ip') }})"
+          - "env:     {{ env_name }} / {{ scope }}"
+          - "cluster: {{ cluster_name }}"
+
+    - name: required tools present
+      shell: command -v {{ item }}
+      loop: [curl, tar]
+      changed_when: false
+
+    - name: hostname follows the inventory name
+      hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: 127.0.1.1 resolves the hostname
+      lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1'
+        line: "127.0.1.1 {{ inventory_hostname }}"
+
+    - name: resolved drop-in directory
+      file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: upstream DNS for systemd-resolved
+      copy:
+        dest: /etc/systemd/resolved.conf.d/platform-deployment.conf
+        content: |
+          [Resolve]
+          DNS={{ dns_servers }}
+        owner: root
+        group: root
+        mode: "0644"
+      register: resolved_conf
+
+    - name: restart systemd-resolved
+      systemd:
+        name: systemd-resolved
+        state: restarted
+      when: resolved_conf.changed
+
+    - name: name resolution works
+      command: resolvectl query github.com
+      register: dns_check
+      changed_when: false
+      retries: 5
+      delay: 3
+      until: dns_check.rc == 0
+
+    - name: egress to the download sources
+      command: curl -sSI --max-time 15 -o /dev/null -w '%{http_code}' {{ item }}
+      loop: "{{ egress_targets }}"
+      register: egress
+      changed_when: false
+      failed_when: false
+
+    - name: egress results
+      debug:
+        msg: "{{ egress.results | map(attribute='item') | zip(egress.results | map(attribute='stdout')) | map('join', ' -> ') | list }}"
+
+    - name: inotify limits for many pods
+      ansible.posix.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/99-platform-deployment-inotify.conf
+        state: present
+        reload: true
+      loop:
+        - { name: fs.inotify.max_user_instances, value: "8192" }
+        - { name: fs.inotify.max_user_watches, value: "524288" }
+
+    - name: the provisioning network, where a scope defines one (bare-metal/on-prem regions only)
+      when: provisioning_interface is defined and provisioning_address is defined
+      block:
+        - name: "netplan for {{ provisioning_interface }}"
+          copy:
+            dest: /etc/netplan/60-provisioning.yaml
+            content: |
+              network:
+                version: 2
+                ethernets:
+                  {{ provisioning_interface }}:
+                    dhcp4: false
+                    addresses: [{{ provisioning_address }}]
+            owner: root
+            group: root
+            mode: "0600"
+          register: provisioning_netplan
+
+        - name: apply it
+          command: netplan apply
+          when: provisioning_netplan.changed
+
+        - name: "{{ provisioning_interface }} must carry {{ provisioning_address }}"
+          command: ip -br addr show {{ provisioning_interface }}
+          register: provisioning_addr
+          changed_when: false
+          retries: 5
+          delay: 3
+          until: (provisioning_address | regex_replace('/.*', '')) in provisioning_addr.stdout
+
+        - name: forward traffic on behalf of the provisioned nodes
+          ansible.posix.sysctl:
+            name: net.ipv4.ip_forward
+            value: "1"
+            sysctl_file: /etc/sysctl.d/99-platform-deployment-provisioning.conf
+            state: present
+            reload: true
+
+        - name: "NAT the provisioning subnets out {{ primary_interface }} — across reboots"
+          copy:
+            dest: /etc/iptables/rules.v4
+            content: |
+              *nat
+              :PREROUTING ACCEPT [0:0]
+              :INPUT ACCEPT [0:0]
+              :OUTPUT ACCEPT [0:0]
+              :POSTROUTING ACCEPT [0:0]
+              {% for cidr in masquerade_sources %}
+              -A POSTROUTING -s {{ cidr }} -o {{ primary_interface }} -j MASQUERADE
+              {% endfor %}
+              COMMIT
+            owner: root
+            group: root
+            mode: "0644"
+          register: nat_rules
+
+        - name: exactly one live MASQUERADE per subnet
+          shell: |
+            for cidr in {{ masquerade_sources | join(' ') }}; do
+              rule="-A POSTROUTING -s $cidr -o {{ primary_interface }} -j MASQUERADE"
+              have=$(iptables -t nat -S POSTROUTING | grep -cFx -- "$rule" || true)
+              [ "$have" -eq 1 ] && continue
+              while [ "$have" -gt 1 ]; do
+                iptables -t nat -D POSTROUTING -s "$cidr" -o {{ primary_interface }} -j MASQUERADE
+                have=$((have - 1))
+              done
+              [ "$have" -eq 1 ] || iptables -t nat -A POSTROUTING -s "$cidr" -o {{ primary_interface }} -j MASQUERADE
+              echo "$cidr"
+            done
+          register: nat_apply
+          changed_when: nat_apply.stdout | length > 0
+
+        - name: every provisioning subnet must be masqueraded
+          shell: iptables -t nat -S POSTROUTING
+          register: nat_live
+          changed_when: false
+          failed_when: >-
+            masquerade_sources
+            | reject('in', nat_live.stdout)
+            | list | length > 0
+
+        - name: provisioning network
+          debug:
+            msg:
+              - "{{ provisioning_addr.stdout | trim }}"
+              - "VLAN {{ provisioning_vlan | default('?') }} — isolated, no gateway"
+              - "masqueraded out {{ primary_interface }}: {{ masquerade_sources | join(', ') }}"
+
+    - name: swap state
+      command: swapon --show --noheadings
+      register: swap
+      changed_when: false
+      failed_when: false
+
+    - name: swap
+      debug:
+        msg: "{{ (swap.stdout | length > 0) | ternary('swap ON (kubelet runs with failSwapOn=false): ' ~ swap.stdout, 'swap off') }}"
+
+    - name: every download source must answer
+      assert:
+        that: egress.results | selectattr('rc', 'ne', 0) | list | length == 0
+        fail_msg: "unreachable: {{ egress.results | selectattr('rc', 'ne', 0) | map(attribute='item') | join(', ') }}"
+        quiet: true

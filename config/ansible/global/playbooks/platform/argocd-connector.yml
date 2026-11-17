@@ -1,0 +1,192 @@
+# Mints an Argo CD API token for the vcluster-platform account (created by
+# platform/argocd/helm-release.yaml's configs.cm.accounts /
+# configs.rbac) and applies the connector Secret that lets vCluster
+# Platform drive that Argo CD instance, then enables the integration on
+# Global's own Cluster object. See docs/argocd-integration.md.
+#
+# Credential minting, so it lives in Ansible rather than Flux
+# (docs/architecture.md's "Why Ansible stages secrets and Flux installs
+# charts"). The first play talks only to Argo CD's own Service; the second
+# goes through the platform gateway (see tasks/platform-gateway-login.yml).
+- name: mint the Argo CD connector token and stage the connector Secret
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    platform_namespace: vcluster-platform
+    argocd_namespace: argocd
+    argocd_account: vcluster-platform
+    connector_name: "{{ argocd_connector_name | default('argocd-main') }}"
+  tasks:
+    - name: namespace {{ platform_namespace }}
+      shell: set -o pipefail; {{ kubectl }} create namespace {{ platform_namespace }} --dry-run=client -o yaml | {{ kubectl }} apply -f -
+      args:
+        executable: /bin/bash
+      register: ns
+      changed_when: "'created' in ns.stdout"
+
+    - name: does the connector Secret already exist?
+      command: "{{ kubectl }} -n {{ platform_namespace }} get secret {{ connector_name }} -o name"
+      register: existing_connector_secret
+      changed_when: false
+      failed_when: false
+
+    # Argo CD's token API appends a new, non-expiring token on every call,
+    # so never re-mint on rerun. Delete the Secret first to force a remint.
+    - name: skip re-minting — connector Secret already exists
+      debug:
+        msg: "{{ platform_namespace }}/{{ connector_name }} already exists — leaving its token as-is. Delete the Secret first to force a remint."
+      when: existing_connector_secret.rc == 0
+
+    - name: wait for Flux's argocd Kustomization to report Ready
+      command: >-
+        {{ kubectl }} wait kustomization.kustomize.toolkit.fluxcd.io/argocd
+        -n flux-system --for=condition=Ready --timeout=600s
+      changed_when: false
+      when: existing_connector_secret.rc != 0
+
+    - name: argocd-server's in-cluster address
+      command: "{{ kubectl }} -n {{ argocd_namespace }} get svc argocd-server -o jsonpath={.spec.clusterIP}"
+      register: argocd_svc
+      changed_when: false
+      when: existing_connector_secret.rc != 0
+
+    - name: the bootstrap admin password Argo CD generated on first install
+      shell: >-
+        set -o pipefail;
+        {{ kubectl }} -n {{ argocd_namespace }} get secret argocd-initial-admin-secret
+        -o jsonpath='{.data.password}' | base64 -d
+      args:
+        executable: /bin/bash
+      register: argocd_admin_pw
+      changed_when: false
+      no_log: true
+      when: existing_connector_secret.rc != 0
+
+    - name: an Argo CD admin session token
+      shell: >-
+        set -o pipefail;
+        curl -fsSk --max-time 15 -X POST http://{{ argocd_svc.stdout }}/api/v1/session
+        -H 'Content-Type: application/json'
+        --data '{"username":"admin","password":"{{ argocd_admin_pw.stdout }}"}'
+      args:
+        executable: /bin/bash
+      register: argocd_session_raw
+      changed_when: false
+      no_log: true
+      when: existing_connector_secret.rc != 0
+
+    - name: the vcluster-platform account's API token
+      shell: >-
+        set -o pipefail;
+        curl -fsSk --max-time 15 -X POST
+        http://{{ argocd_svc.stdout }}/api/v1/account/{{ argocd_account }}/token
+        -H 'Authorization: Bearer {{ (argocd_session_raw.stdout | from_json).token }}'
+        -H 'Content-Type: application/json' --data '{}'
+      args:
+        executable: /bin/bash
+      register: argocd_token_raw
+      changed_when: false
+      no_log: true
+      when: existing_connector_secret.rc != 0
+
+    - name: the Argo CD connector Secret
+      shell: >-
+        set -o pipefail;
+        {{ kubectl }} -n {{ platform_namespace }} create secret generic {{ connector_name }}
+        --from-literal=server=http://argocd-server.{{ argocd_namespace }}.svc
+        --from-literal=namespace={{ argocd_namespace }}
+        --from-literal=token='{{ (argocd_token_raw.stdout | from_json).token }}'
+        --dry-run=client -o yaml
+        | {{ kubectl }} label --local -f - loft.sh/connector-type=argocd -o yaml
+        | {{ kubectl }} apply -f -
+      args:
+        executable: /bin/bash
+      register: connector_secret
+      changed_when: "'created' in connector_secret.stdout or 'configured' in connector_secret.stdout"
+      no_log: true
+      when: existing_connector_secret.rc != 0
+
+    - name: connector staged
+      debug:
+        msg:
+          - "connector Secret {{ platform_namespace }}/{{ connector_name }} staged (loft.sh/connector-type: argocd)"
+          - "next: enable it on each Cluster (spec.argoCD.enabled: true, spec.argoCD.connector: {{ connector_name }})"
+      when: existing_connector_secret.rc != 0
+
+# Separate play, same file, so one invocation does both.
+- name: enable the Argo CD integration on Global's own Cluster object
+  hosts: control_plane_seed
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: /usr/local/bin/kubectl --kubeconfig /var/lib/vcluster/kubeconfig.yaml --request-timeout=15s
+    platform_namespace: vcluster-platform
+    argocd_namespace: argocd
+    argocd_account: vcluster-platform
+    connector_name: "{{ argocd_connector_name | default('argocd-main') }}"
+    # Platform names the Cluster object for the cluster it's installed on
+    # "loft-cluster" by default. Override with -e global_cluster_name=...
+    global_cluster_name: loft-cluster
+  tasks:
+    # Global only self-registers its Cluster object once the Platform is
+    # running; without this wait the lookup below fails spuriously.
+    - name: wait for Flux's vcluster-platform Kustomization to report Ready (installs the chart that self-registers this Cluster)
+      command: >-
+        {{ kubectl }} wait kustomization.kustomize.toolkit.fluxcd.io/vcluster-platform
+        -n flux-system --for=condition=Ready --timeout=600s
+      changed_when: false
+
+    - import_tasks: tasks/platform-gateway-login.yml
+
+    # admin_access_key block + cleanup: see tasks/platform-gateway-login.yml.
+    - name: patch Global's Cluster object through the gateway
+      block:
+        - name: Global's own Cluster object, through the platform gateway (not raw kubectl — see this file's header comment)
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 15 -o /dev/null -w '%{http_code}'
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/clusters/{{ global_cluster_name }}'
+          args:
+            executable: /bin/bash
+          register: global_cluster
+          changed_when: false
+          no_log: true
+          # The Kustomization reports Ready slightly before the Platform has
+          # registered loft-cluster and settled RBAC, so a first GET can 403.
+          until: global_cluster.stdout == '200'
+          retries: 30
+          delay: 10
+
+        - name: fail with guidance if it doesn't exist under that name
+          fail:
+            msg:
+              - "no Cluster named {{ global_cluster_name }} found (gateway returned {{ global_cluster.stdout }})"
+              - "list them with: curl -sk -H 'Authorization: Bearer <admin key>' https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/clusters"
+              - "then rerun with -e global_cluster_name=<the real name>"
+          when: global_cluster.stdout != '200'
+
+        - name: patch spec.argoCD onto it (merge — leaves spec.local/networkPeer/config alone)
+          shell: >-
+            set -o pipefail;
+            curl -sk --max-time 15 -X PATCH
+            -H 'Authorization: Bearer {{ admin_access_key }}'
+            -H 'Content-Type: application/merge-patch+json'
+            --data '{"spec":{"argoCD":{"enabled":true,"connector":"{{ connector_name }}"}}}'
+            -w '\n%{http_code}'
+            'https://{{ loft_svc.stdout }}/kubernetes/management/apis/management.loft.sh/v1/clusters/{{ global_cluster_name }}'
+          args:
+            executable: /bin/bash
+          register: global_argocd_patch
+          changed_when: global_argocd_patch.stdout_lines[-1] is match('^2')
+          failed_when: global_argocd_patch.stdout_lines[-1] is not match('^2')
+          no_log: true
+
+        - name: result
+          debug:
+            msg: "Cluster {{ global_cluster_name }}: spec.argoCD.enabled=true, connector={{ connector_name }}"
+
+      always:
+        - import_tasks: tasks/platform-gateway-login-cleanup.yml

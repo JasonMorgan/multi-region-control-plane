@@ -1,0 +1,110 @@
+{% set ha = (groups['control_plane'] | length > 1) %}
+{% set scale = (scale_profile is defined and scale_profile != 'single-node') %}
+controlPlane:
+  proxy:
+    extraSANs:
+{% for h in groups['control_plane'] | sort %}
+      - {{ hostvars[h].node_ip }}
+      - {{ h }}
+{% endfor %}
+{% if ha and ha_endpoint_mode in ['kube_vip', 'external_lb'] %}
+      - {{ ha_vip if ha_endpoint_mode == 'kube_vip' else ha_external_endpoint.split(':')[0] }}
+{% endif %}
+
+{% if ha and ha_endpoint_mode in ['kube_vip', 'external_lb'] %}
+  # Single stable endpoint for admin kubectl access and for the URL worker
+  # nodes dial when joining (see nodes/join-{gpu,cpu}.yml's
+  # control_plane_endpoint). Toggled by ha_endpoint_mode — see
+  # docs/architecture.md's "High availability" section. Deliberately unset
+  # for ha_endpoint_mode: daemon_lb — that mode has no VIP/external-LB
+  # address at all, by design, and
+  # relies entirely on privateNodes.daemon.controlPlaneLoadBalancer below
+  # instead.
+  endpoint: "{{ (ha_vip ~ ':8443') if ha_endpoint_mode == 'kube_vip' else ha_external_endpoint }}"
+{% endif %}
+
+  advanced:
+    konnectivity:
+      server:
+        enabled: false
+      agent:
+        enabled: false
+{% if scale %}
+        replicas: {{ konnectivity_agent_replicas | default(scale_profiles[scale_profile].konnectivity_agent_replicas) }}
+{% endif %}
+{% if ha and ha_endpoint_mode == 'kube_vip' %}
+    kubeVip:
+      enabled: true
+      interface: {{ ha_vip_interface | default(primary_interface) }}
+      # CIDR of the network's actual gateway/router address (NOT the VIP
+      # and NOT a host's own IP) — vcluster-pro validates this as a CIDR
+      # and installation fails with 'kubeVip.gateway "" is not a valid
+      # CIDR' if it's left unset. Used for policy-based routing of the
+      # VIP — see https://www.vcluster.com/docs/vcluster/configure/vcluster-yaml/control-plane/other/advanced/kube-vip.
+      gateway: {{ ha_vip_gateway | mandatory }}
+{% endif %}
+
+  standalone:
+    joinNode:
+      enabled: {{ control_plane_join_node | default(true) | lower }}
+
+  distro:
+    k8s:
+      image:
+        tag: {{ k8s_version }}
+      apiServer:
+        extraArgs:
+          - --service-node-port-range={{ node_port_range }}
+{% if scale %}
+          - --max-requests-inflight=800
+          - --max-mutating-requests-inflight=400
+      controllerManager:
+        extraArgs:
+          - --kube-api-qps=200
+          - --kube-api-burst=400
+      scheduler:
+        extraArgs:
+          - --kube-api-qps=200
+          - --kube-api-burst=400
+{% endif %}
+
+  backingStore:
+    etcd:
+      embedded:
+        enabled: true
+
+{% if scale %}
+  coredns:
+    deployment:
+      replicas: {{ coredns_replicas | default(scale_profiles[scale_profile].coredns_replicas) }}
+{% endif %}
+
+privateNodes:
+  enabled: true
+  daemon:
+    enabled: true
+    controlPlaneLoadBalancer:
+      # Mutually exclusive with controlPlane.endpoint/kubeVip (vcluster-pro's
+      # own config validation forbids combining them), so this is disabled
+      # for the kube_vip/external_lb HA modes — only N==1 and
+      # ha_endpoint_mode: daemon_lb use it for admin-facing/worker traffic.
+      # daemon_lb sets
+      # neither controlPlane.endpoint nor kubeVip.enabled even at N==3,
+      # leaving this always-on instead, so every node (control-plane and
+      # worker) fans its API traffic out across all control-plane members
+      # via its own local 127.0.0.1:{{ daemon_lb_port }} daemon rather than
+      # a single VIP/LB address — see docs/architecture.md's "High
+      # availability" section for the tradeoff (no single stable admin
+      # endpoint) against kube_vip/external_lb's own open item (whether
+      # workers' failover survives this being disabled on the
+      # control-plane side).
+      enabled: {{ (not ha or ha_endpoint_mode == 'daemon_lb') | lower }}
+      kubeProxy: true
+      port: {{ daemon_lb_port }}
+
+deploy:
+  cni:
+    flannel:
+      enabled: false
+  kubeProxy:
+    enabled: true

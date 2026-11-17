@@ -1,0 +1,61 @@
+# scope MUST be "global" — config/ansible/play resolves it to the
+# config/ansible/global/playbooks/ directory.
+scope: global
+env_name: gcp_region_b
+cluster_name: gcp_region_b
+
+# Same values and comments as ../gcp_region_a/group_vars/all.yml except where
+# noted; keep the two in step.
+vcluster_version: v0.37.4
+k8s_version: v1.36.2
+cilium_version: 1.19.5
+helm_version: v3.21.3
+daemon_lb_port: 12057
+
+# Same GCE image family as us-east4 — "ens4", not AWS's "ens5".
+primary_interface: ens4
+# Kubernetes default. The Service's actual nodePort moved to 30443
+# (platform/platform-endpoint/overlays/gcp), so this never needs widening
+# down to include 443.
+node_port_range: 30000-32767
+
+# A separate 3-node cluster sharing the one Cloud SQL database, not nodes
+# joining us-east4's cluster.
+ha_endpoint_mode: daemon_lb
+ha_vip: "" # not used by daemon_lb
+ha_vip_gateway: "" # not used by daemon_lb
+ha_vip_interface: "{{ primary_interface }}"
+ha_external_endpoint: "" # not used by daemon_lb
+ha_join_timeout: 600
+
+control_plane_join_node: true
+
+vault_addr: ""
+netbox_url: ""
+
+# cluster_config: see the matching comment in ../gcp_region_a.
+cluster_config:
+  cluster_name: "{{ cluster_name }}"
+  gcp_project_id: "{{ gcp_project_id }}"
+  region: "{{ multiregion_region }}"
+  loft_host: "platform.CHANGEME.example.com"
+  regional_host: "region-b.CHANGEME.example.com" # matches loadbalancer.tf's DNS record, keyed by the region-b slot
+  domain: "CHANGEME.example.com" # must match config/terraform/gcp/terraform.tfvars's domain
+
+cluster_config_tofu_dir: config/terraform/gcp
+cluster_config_tofu_outputs:
+  db_write_endpoint: db_write_endpoint
+  acme_email: acme_email
+
+multiregion_region: "us-central1"
+# This cluster joins an ALREADY-bootstrapped shared admin user (us-east4's,
+# matching database.tf's Cloud SQL primary). Without this, a first-ever
+# platform/secrets run here would generate a fresh, never-applied password.
+multiregion_primary_region: "us-east4"
+openbao_enabled: "true"
+database_enabled: "false"
+
+# db_superuser: see ../gcp_region_a.
+db_superuser:
+  username: postgres
+  password_tofu_output: db_postgres_password

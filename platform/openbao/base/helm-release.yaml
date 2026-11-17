@@ -1,0 +1,140 @@
+# Per-region OpenBao HA: 3 replicas with Raft storage, not shared across
+# regions (only the Cloud KMS unseal key is shared). The chart's default
+# server.affinity already spreads the replicas across nodes.
+#
+# injector.enabled: false: secrets are delivered by External Secrets
+# Operator, not Agent injection.
+#
+# tls_disable = 1, matching the chart's HA/raft example: every client is
+# in-cluster (ESO, platform/secrets via kubectl exec), with no external
+# Service or Ingress.
+#
+# The overlays/gcp overlay supplies an `openbao-seal` ConfigMap holding
+# seal.hcl, loaded as a second -config file (extraArgs + extraVolumes
+# below): gcpckms against the shared Cloud KMS key
+# (config/terraform/gcp/kms.tf), using each node's service account.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: openbao
+  namespace: openbao
+spec:
+  interval: 5m0s
+  timeout: 15m0s
+  targetNamespace: openbao
+  storageNamespace: openbao
+  releaseName: openbao
+  install:
+    createNamespace: true
+  chart:
+    spec:
+      chart: openbao
+      # Pinned below openbao-helm 0.30.0 (appVersion v2.7.0), which moved
+      # gcpckms to an external plugin. Don't bump past 0.29.x without adding
+      # the `plugin "kms" gcpckms` stanza and rehearsing it locally first.
+      version: "0.29.6"
+      sourceRef:
+        kind: HelmRepository
+        name: openbao
+        namespace: openbao
+  values:
+    injector:
+      enabled: false
+    server:
+      dataStorage:
+        enabled: true
+        size: 10Gi
+        storageClass: local-path
+      ha:
+        enabled: true
+        replicas: 3
+        raft:
+          enabled: true
+          config: |
+            ui = true
+
+            listener "tcp" {
+              tls_disable = 1
+              address = "[::]:8200"
+              cluster_address = "[::]:8201"
+            }
+
+            # retry_join: openbao-1/openbao-2 join the Raft cluster on their
+            # own once openbao-0 is initialized (the seal then unseals them).
+            # Ordering is safe: podManagementPolicy is OrderedReady and
+            # readiness is `bao status` (passes only once unsealed). All
+            # three peers are listed so any survivor can be rejoined.
+            storage "raft" {
+              path = "/openbao/data"
+              retry_join {
+                leader_api_addr = "http://openbao-0.openbao-internal:8200"
+              }
+              retry_join {
+                leader_api_addr = "http://openbao-1.openbao-internal:8200"
+              }
+              retry_join {
+                leader_api_addr = "http://openbao-2.openbao-internal:8200"
+              }
+            }
+
+            service_registration "kubernetes" {}
+      # Extra -config files, merged with the config above:
+      # - the profile's seal stanza (see this file's header);
+      # - this pod's self-initialization file, written by the selfinit-gate
+      #   init container below: the initialize stanzas
+      #   (selfinit-configmap.yaml) only for the first member of a brand-new
+      #   cluster, an empty file for everyone else.
+      extraArgs: "-config=/openbao/userconfig/openbao-seal/seal.hcl -config=/openbao/selfinit/selfinit.hcl"
+      extraVolumes:
+        - type: configMap
+          name: openbao-seal
+        - type: configMap
+          name: openbao-selfinit
+      volumes:
+        - name: selfinit
+          emptyDir: {}
+      volumeMounts:
+        - name: selfinit
+          mountPath: /openbao/selfinit
+      # Decides, at every pod start, whether this pod may self-initialize.
+      # Only openbao-0, and only when neither peer exists: the headless
+      # openbao-internal Service publishes not-ready pods
+      # (publishNotReadyAddresses), so a peer that resolves exists. If a peer
+      # exists but can't be reached, fail and let Kubernetes retry instead of
+      # guessing; guessing wrong is how you get two clusters. (Restarting with
+      # intact storage never re-runs self-init anyway; this guards the
+      # lost-volume case.)
+      # No `{{` (the chart runs this through Helm's tpl) and no `${...}`
+      # (Flux's postBuild substitution); plain $var is left alone by both.
+      # Image matches the chart's server image (appVersion v2.6.3).
+      extraInitContainers:
+        - name: selfinit-gate
+          image: quay.io/openbao/openbao:2.6.3
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              out=/openbao/selfinit/selfinit.hcl
+              if [ "$(hostname)" != "openbao-0" ]; then
+                : > "$out"; echo "$(hostname): joins via retry_join, no self-init"; exit 0
+              fi
+              for peer in openbao-1 openbao-2; do
+                host="$peer.openbao-internal"
+                if getent hosts "$host" >/dev/null 2>&1; then
+                  if status="$(bao status -address="http://$host:8200" -format=json 2>/dev/null)"; then rc=0; else rc=$?; fi
+                  if [ "$rc" -eq 1 ] || [ -z "$status" ]; then
+                    echo "$peer exists but is unreachable; refusing to guess, will retry"; exit 1
+                  fi
+                  if echo "$status" | grep -q '"initialized": true'; then
+                    : > "$out"; echo "$peer is already initialized: rejoining the existing cluster, no self-init"; exit 0
+                  fi
+                fi
+              done
+              cp /openbao/userconfig/openbao-selfinit/selfinit.hcl "$out"
+              echo "no initialized peers: brand-new cluster, openbao-0 self-initializes"
+          volumeMounts:
+            - name: selfinit
+              mountPath: /openbao/selfinit
+            - name: userconfig-openbao-selfinit
+              mountPath: /openbao/userconfig/openbao-selfinit
+              readOnly: true

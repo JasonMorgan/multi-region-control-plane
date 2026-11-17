@@ -1,0 +1,42 @@
+# GCP: Cloud SQL through its own cloud-sql-proxy, run as a native sidecar
+# (an init container with restartPolicy: Always) so the Job still completes
+# when the grants container exits. Same proxy image, impersonated service
+# account and write endpoint as the Platform's sidecar
+# (platform/vcluster-platform/overlays/gcp/values.yaml), minus
+# --auto-iam-authn: this connects as the built-in postgres user with a
+# password. The user to grant is the shared kine IAM database user
+# (database.tf's google_sql_user.kine_shared). ${gcp_project_id} and
+# ${db_write_endpoint} come from cluster-config.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - target:
+      kind: Job
+      name: db-grants
+    patch: |-
+      - op: add
+        path: /spec/template/spec/initContainers
+        value:
+          - name: cloud-sql-proxy
+            image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.26.2
+            restartPolicy: Always
+            args:
+              - --structured-logs
+              - --private-ip
+              - --port=5432
+              - --impersonate-service-account=platform-kine-shared@${gcp_project_id}.iam.gserviceaccount.com
+              - ${db_write_endpoint}
+            securityContext:
+              runAsNonRoot: true
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: PGHOST
+          value: 127.0.0.1
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: DB_IAM_USERS
+          value: platform-kine-shared@${gcp_project_id}.iam

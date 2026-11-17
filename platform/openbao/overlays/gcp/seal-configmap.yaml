@@ -1,0 +1,17 @@
+# Loaded by bao server as a second -config file (see ../../base/helm-release.yaml).
+# key_ring and crypto_key are the fixed names config/terraform/gcp/kms.tf
+# creates. Each region's node service account already has
+# cryptoKeyEncrypterDecrypter + cloudkms.viewer on this key (kms.tf).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-seal
+  namespace: openbao
+data:
+  seal.hcl: |
+    seal "gcpckms" {
+      project    = "${gcp_project_id}"
+      region     = "global"
+      key_ring   = "openbao-unseal"
+      crypto_key = "openbao-unseal-key"
+    }

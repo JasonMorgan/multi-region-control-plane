@@ -1,0 +1,23 @@
+kubeProxyReplacement: false
+
+devices: "{{ primary_interface }}"
+directRoutingDevice: {{ primary_interface }}
+
+ipam:
+  mode: kubernetes
+
+routingMode: tunnel
+tunnelProtocol: geneve
+
+# Explicit because auto-detection can leave pod egress un-masqueraded,
+# which cloud anti-spoofing checks then drop — see docs/architecture.md.
+enableIPv4Masquerade: true
+egressMasqueradeInterfaces: "{{ primary_interface }}"
+
+operator:
+  replicas: 1
+
+rollOutCiliumPods: true
+
+k8sServiceHost: {{ local_api_host }}
+k8sServicePort: {{ local_api_port }}
