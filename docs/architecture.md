@@ -61,7 +61,7 @@ here), but shared with Regional's own bootstrap, which isn't part of this
 template (see the root README's "Extending this template"). The numbers
 come from vcluster's own sizing-and-performance guidance (P5/P6 resource
 profiles), with etcd/CoreDNS/konnectivity replica counts sized
-proportionally for a 3000-node target. There is no vcluster-published
+proportionally for a large worker-node count. There is no vcluster-published
 "tested to exactly N real nodes" ceiling — treat these as best-available
 starting points, not verified limits, and re-check against the current
 CoreDNS/konnectivity scaling guidance before relying on them for a real

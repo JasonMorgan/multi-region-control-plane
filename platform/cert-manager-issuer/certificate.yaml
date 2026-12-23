@@ -1,9 +1,8 @@
 # One certificate for the apex plus a wildcard, covering both the shared
 # hostname (config.loftHost) and every region's own hostname
-# (multiRegion.host) without reissuing per region — brief's decision table:
-# "a wildcard if simpler". secretName must match vcluster-platform's own
-# tls.secret (group_vars' tls_block, set only once this Certificate is
-# Ready — see platform/vcluster-platform/helm-release.yaml's comment on why
+# (multiRegion.host) without reissuing per region. secretName must match
+# vcluster-platform's own tls.secret (group_vars' tls_block, set only once
+# this Certificate is Ready — see platform/vcluster-platform/helm-release.yaml's comment on why
 # flipping tls_block on first would crash the pod).
 apiVersion: cert-manager.io/v1
 kind: Certificate

@@ -55,9 +55,8 @@ resource "google_compute_firewall" "health_check" {
 # Still all tcp/udp/icmp within that scope, matching the local-VM harness's
 # `allow-internal` rule; narrow the protocol/port list once the exact set
 # vCluster Standalone + embedded etcd + Cilium need is pinned down and
-# verified (see the platform-endpoint plan's phase 2b) — getting that
-# wrong is an availability risk for control-plane/etcd traffic, not a
-# style issue, so it isn't guessed at here.
+# verified — getting that wrong is an availability risk for
+# control-plane/etcd traffic, not a style issue, so it isn't guessed at here.
 resource "google_compute_firewall" "internal" {
   for_each = var.regions
 

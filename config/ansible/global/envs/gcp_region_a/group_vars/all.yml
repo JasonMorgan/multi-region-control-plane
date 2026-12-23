@@ -30,9 +30,6 @@ ha_join_timeout: 600
 # availability" section.
 control_plane_join_node: true
 
-vault_addr: ""
-netbox_url: ""
-
 # Instance-specific values for this cluster, written into the cluster-config
 # ConfigMap by cluster/flux-bootstrap and substituted into the Flux
 # Kustomizations that need them (config/README.md).

@@ -5,7 +5,7 @@
 #
 # These numbers come from vcluster's own sizing-and-performance.mdx
 # guidance (P5/P6 resource profiles) plus etcd/CoreDNS/konnectivity
-# replica counts sized proportionally for a 3000-node target. There is no
+# replica counts sized proportionally for a large worker-node count. There is no
 # vcluster-published "tested to exactly N real nodes" ceiling — this is
 # best-available configuration guidance, not a verified number. Re-check
 # CoreDNS/konnectivity sizing against the current coredns-scaling.mdx at

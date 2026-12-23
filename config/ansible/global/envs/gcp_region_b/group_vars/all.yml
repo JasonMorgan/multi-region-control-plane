@@ -30,9 +30,6 @@ ha_join_timeout: 600
 
 control_plane_join_node: true
 
-vault_addr: ""
-netbox_url: ""
-
 # cluster_config: see the matching comment in ../gcp_region_a.
 cluster_config:
   cluster_name: "{{ cluster_name }}"
